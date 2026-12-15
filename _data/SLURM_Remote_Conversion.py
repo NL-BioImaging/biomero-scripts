@@ -50,7 +50,7 @@ CONV_OPTIONS_SOURCE = ['zarr']
 CONV_OPTIONS_TARGET = ['tiff', 'zarr']
 
 # Version constant for easy version management
-VERSION = "2.8.3"
+VERSION = "2.8.4"
 
 
 def resolve_log_fallback_target(client, conn):
