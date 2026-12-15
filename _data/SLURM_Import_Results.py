@@ -122,6 +122,11 @@ from biomero_schema.zarr import (
     SHALLOW_COLLECTION_NAMESPACE,
     ShallowManifest,
 )
+from biomero_shallower.discovery import (
+    discover_ngff_nodes,
+    find_returned_zarr_stores,
+)
+from biomero_shallower.ngff import PixelIdentityError, node_directory
 try:
     from omero_upload import upload_ln_s
     INPLACE_ATTACHMENTS_AVAILABLE = True
@@ -735,45 +740,87 @@ def find_supported_image_paths(base_path: str, recursive: bool = True) -> List[s
 
 
 def find_label_zarr_paths(base_path: str) -> List[str]:
-    """Find label Zarr directories without changing native paths or metadata.
-    
-    Searches for subdirectories matching the pattern: *.zarr/labels/*/
-    where the subdirectory itself is a valid zarr array (contains .zattrs, .zgroup, etc.)
-    
+    """Find the label images of returned OME-Zarr stores from their metadata.
+
+    Finds the outermost ``*.zarr`` stores without walking their chunks, then
+    reads the labels each image declares in its metadata (``.zattrs`` on Zarr
+    v2, ``zarr.json`` on v3): those of a single image
+    (``<store>/labels/<name>``) and those of every field of a Plate
+    (``<plate>/<row>/<col>/<field>/labels/<name>``). Paths and metadata are
+    not changed.
+
     Args:
-        base_path: Base directory to search for zarr files.
-        
+        base_path (str): Base directory to search for Zarr stores.
+
     Returns:
-        List of paths to label zarr directories.
+        List[str]: Paths to the label image directories.
     """
-    label_zarrs = []
     logger.debug(f"Scanning for label zarr directories in: {base_path}")
-    
-    # Find all .zarr directories first
-    zarr_pattern = os.path.join(base_path, "**", "*.zarr")
-    zarr_dirs = [path for path in glob.glob(zarr_pattern, recursive=True) if os.path.isdir(path)]
-    
-    for zarr_dir in zarr_dirs:
-        labels_dir = os.path.join(zarr_dir, "labels")
-        if os.path.isdir(labels_dir):
-            # Look for subdirectories in labels/ that are themselves zarr arrays
-            for item in os.listdir(labels_dir):
-                potential_label_zarr = os.path.join(labels_dir, item)
-                if os.path.isdir(potential_label_zarr):
-                    # Check if this is a valid zarr array (has .zattrs or .zgroup or zarr.json)
-                    has_zattrs = os.path.exists(os.path.join(potential_label_zarr, ".zattrs"))
-                    has_zgroup = os.path.exists(os.path.join(potential_label_zarr, ".zgroup"))
-                    has_zarrjson = os.path.exists(os.path.join(potential_label_zarr, "zarr.json"))
-                    
-                    if has_zattrs or has_zgroup or has_zarrjson:
-                        # The importer recognizes Zarr through the containing
-                        # *.zarr path. Renaming internal nodes breaks NGFF and
-                        # RO-Crate references, even when pixel data is unchanged.
-                        label_zarrs.append(potential_label_zarr)
-                        logger.debug(f"Found label zarr: {potential_label_zarr}")
-    
+    label_zarrs = []
+    for store in find_returned_zarr_stores(base_path):
+        label_zarrs.extend(find_store_label_paths(store))
     logger.info(f"Found {len(label_zarrs)} label zarr directories in {base_path}")
     return label_zarrs
+
+
+def find_store_label_paths(store: Path) -> List[str]:
+    """Find the label images one OME-Zarr store declares.
+
+    Uses the image or Plate structure the store declares, read by
+    BIOMERO.shallower's ``discover_ngff_nodes``. That reader is strict: it
+    rejects metadata it cannot interpret exactly, such as a labels group
+    without a ``labels`` list or consolidated Zarr v3 metadata. Such a store
+    falls back to listing ``<store>/labels``, as label discovery did before it
+    read the metadata, so a single image keeps its labels.
+
+    Args:
+        store (Path): The store directory.
+
+    Returns:
+        List[str]: Paths to the label image directories of the store.
+    """
+    try:
+        ngff_nodes = discover_ngff_nodes(store)
+    except PixelIdentityError as exc:
+        logger.warning(
+            f"Cannot read the OME-Zarr structure of {store}: {exc}. Looking "
+            f"for label images in {store / 'labels'} only; labels of Plate "
+            f"fields in this store are not found")
+        return list_label_directories(store)
+    # The importer recognizes Zarr through the containing *.zarr path.
+    # Renaming internal nodes breaks NGFF and RO-Crate references, even when
+    # pixel data is unchanged, so label paths are returned as they are.
+    label_paths = [
+        str(node_directory(store, node.node_path))
+        for node in ngff_nodes if node.role == "label"
+    ]
+    for label_path in label_paths:
+        logger.debug(f"Found label zarr: {label_path}")
+    return label_paths
+
+
+def list_label_directories(store: Path) -> List[str]:
+    """List the Zarr directories in ``<store>/labels`` without its labels list.
+
+    Args:
+        store (Path): The store directory.
+
+    Returns:
+        List[str]: Paths to the subdirectories of ``<store>/labels`` that
+            have Zarr metadata (``.zattrs``, ``.zgroup`` or ``zarr.json``).
+    """
+    labels_dir = store / "labels"
+    if not labels_dir.is_dir():
+        return []
+    label_paths = []
+    for candidate in sorted(labels_dir.iterdir()):
+        has_zarr_metadata = any(
+            (candidate / name).exists()
+            for name in (".zattrs", ".zgroup", "zarr.json"))
+        if candidate.is_dir() and has_zarr_metadata:
+            logger.debug(f"Found label zarr: {candidate}")
+            label_paths.append(str(candidate))
+    return label_paths
 
 
 def getOriginalFilename(name: str) -> str:
