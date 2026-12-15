@@ -2146,7 +2146,6 @@ def write_result_retrieval_marker(
 def extract_or_reuse_slurm_results(
     slurmClient: SlurmClient,
     slurm_job_id: str,
-    local_tmp_storage: Optional[str],
     group_name: str,
     wf_id: UUID,
     message: str,
@@ -2170,7 +2169,6 @@ def extract_or_reuse_slurm_results(
     return extract_slurm_results_zip(
         slurmClient,
         slurm_job_id,
-        local_tmp_storage,
         group_name,
         wf_id,
         message,
@@ -2181,28 +2179,27 @@ def extract_or_reuse_slurm_results(
 def extract_slurm_results_zip(
     slurmClient: SlurmClient,
     slurm_job_id: str,
-    local_tmp_storage: str,
     group_name: str,
     wf_id: UUID,
     message: str,
     omero_conn=None,
 ) -> Tuple[str, str, str, str, str]:
-    """Extract and copy SLURM results zip once for reuse by multiple workflows.
+    """Retrieve the SLURM results zip into permanent storage and extract it there.
 
     Performs the expensive network operations (data location extraction, zipping on SLURM,
-    copying locally) exactly once to avoid duplication.
+    downloading) exactly once to avoid duplication. The archive is downloaded
+    straight into the results folder, so it is written locally only once.
 
     Args:
         slurmClient: BIOMERO SlurmClient instance.
         slurm_job_id: SLURM job ID.
-        local_tmp_storage: Local temporary storage path.
         group_name: Name of the OMERO group.
         wf_id: Workflow ID.
         message: Message to be returned in the tuple.
         omero_conn: Workflow connection kept alive while remote shallowing runs.
 
     Returns:
-        slurm_data_path, permanent_storage_path, temporary_zip_file_path, filename, message
+        slurm_data_path, permanent_storage_path, archive_path, filename, message
 
     Raises:
         RuntimeError: If any extraction step fails.
@@ -2289,69 +2286,111 @@ def extract_slurm_results_zip(
 
     logger.info("Successfully zipped data on SLURM server")
 
-    # Copy zip from SLURM to local storage
-    logger.info(f"Copying zip file to local storage: {local_tmp_storage}")
+    permanent_storage_path = get_workflow_results_path(group_name, wf_id)
+    archive_path = download_result_archive(
+        slurmClient, slurm_data_path, filename, permanent_storage_path)
+    extract_result_archive(
+        permanent_storage_path, archive_path, wf_id, slurm_job_id)
+    message += f"\nALL results moved to permanent storage: {permanent_storage_path}"
+    return slurm_data_path, permanent_storage_path, archive_path, filename, message
+
+
+def download_result_archive(
+    slurmClient: SlurmClient,
+    slurm_data_path: str,
+    filename: str,
+    results_path: str,
+) -> str:
+    """Download and check the results zip straight into the results folder.
+
+    The download goes through a temporary file in ``results_path`` and appears
+    under its final name only when complete, so no staging copy is needed. An
+    archive that fails the download or the content check is removed again,
+    with ``results_path`` when that is then empty, so a retry cannot reuse it.
+
+    Args:
+        slurmClient: BIOMERO SlurmClient instance.
+        slurm_data_path: Folder on Slurm that holds the zip.
+        filename: Name of the zip, without ``.zip`` extension.
+        results_path: Permanent results folder to download into.
+
+    Returns:
+        Path of the downloaded zip.
+
+    Raises:
+        RuntimeError: If the download fails or the archive holds no files.
+    """
+    archive_path = os.path.join(results_path, f"{filename}.zip")
+    logger.info(f"Downloading result archive to permanent storage: {results_path}")
     try:
-        copy_result = slurmClient.copy_zip_locally(local_tmp_storage, f"{slurm_data_path}/{filename}")
-
-        # Validate copied zip file
-        temporary_zip_file_path = f"{local_tmp_storage.rstrip('/')}/{filename}.zip"
-        if not os.path.exists(temporary_zip_file_path):
-            error_msg = f"Copied zip file not found: {temporary_zip_file_path}"
-            logger.error(error_msg)
-            raise RuntimeError(error_msg)
-
-        # Small or highly compressible results can form a valid sub-KB ZIP.
-        # Validate its contents instead of imposing a compressed-size minimum.
-        try:
-            with zipfile.ZipFile(temporary_zip_file_path, 'r') as zip_ref:
-                file_list = zip_ref.namelist()
-                if not file_list:
-                    error_msg = "SLURM transfer failed: Zip file contains no files. Check if the original image export completed successfully."
-                    logger.error(error_msg)
-                    raise RuntimeError(error_msg)
-
-                # Check for meaningful files (not just directories or empty files)
-                meaningful_files = [
-                    f for f in file_list if not f.endswith('/') and f.strip()]
-                if not meaningful_files:
-                    error_msg = "SLURM transfer failed: Zip contains only directories, no actual files. Check if the original image export completed successfully."
-                    logger.error(error_msg)
-                    raise RuntimeError(error_msg)
-
-                logger.info(
-                    f"Zip validation successful: {len(meaningful_files)} files found")
-
-        except zipfile.BadZipFile as zip_e:
-            error_msg = f"SLURM transfer failed: Copied file is not a valid zip: {zip_e}"
-            logger.error(error_msg)
-            raise RuntimeError(error_msg)
-
-        logger.info("Successfully copied and validated zip from SLURM server")
-
-        # Move all results to permanent storage (pass existing zip to avoid re-extraction)
-        logger.info("Moving ALL results to permanent storage...")
-        permanent_storage_path = move_results_to_permanent_storage(
-            slurmClient, slurm_job_id, group_name, wf_id, temporary_zip_file_path)
-        message += f"\nALL results moved to permanent storage: {permanent_storage_path}"
-        logger.info(
-            f"Comprehensive permanent storage created at: {permanent_storage_path}")
-
-        return slurm_data_path, permanent_storage_path, temporary_zip_file_path, filename, message
-
+        os.makedirs(results_path, exist_ok=True)
+        slurmClient.copy_zip_locally(
+            results_path, f"{slurm_data_path}/{filename}")
+        validate_result_archive(archive_path)
     except Exception as e:
+        discard_result_archive(archive_path, results_path)
         logger.error(f"Failed to copy/validate zip: {e}")
         raise RuntimeError(f"Copy zip failed: {e}")
+    logger.info("Successfully copied and validated zip from SLURM server")
+    return archive_path
 
 
-def move_results_to_permanent_storage(
-    slurmClient: SlurmClient,
-    slurm_job_id: str,
-    group_name: str,
+def validate_result_archive(archive_path: str) -> None:
+    """Check that a downloaded results zip is readable and holds files.
+
+    Small or highly compressible results can form a valid sub-KB ZIP, so the
+    contents are checked instead of a minimum compressed size.
+
+    Args:
+        archive_path: Path of the downloaded zip.
+
+    Raises:
+        RuntimeError: If the zip is missing, unreadable or holds no files.
+    """
+    if not os.path.exists(archive_path):
+        raise RuntimeError(f"Copied zip file not found: {archive_path}")
+    try:
+        with zipfile.ZipFile(archive_path, 'r') as zip_ref:
+            file_list = zip_ref.namelist()
+    except zipfile.BadZipFile as zip_e:
+        raise RuntimeError(
+            f"SLURM transfer failed: Copied file is not a valid zip: {zip_e}")
+    if not file_list:
+        raise RuntimeError(
+            "SLURM transfer failed: Zip file contains no files. Check if the "
+            "original image export completed successfully.")
+    meaningful_files = [
+        f for f in file_list if not f.endswith('/') and f.strip()]
+    if not meaningful_files:
+        raise RuntimeError(
+            "SLURM transfer failed: Zip contains only directories, no actual "
+            "files. Check if the original image export completed successfully.")
+    logger.info(
+        f"Zip validation successful: {len(meaningful_files)} files found")
+
+
+def discard_result_archive(archive_path: str, results_path: str) -> None:
+    """Remove an unusable downloaded zip, and its results folder if now empty.
+
+    Args:
+        archive_path: Path of the downloaded zip.
+        results_path: Results folder the zip was downloaded into.
+    """
+    for remove, path in ((os.remove, archive_path), (os.rmdir, results_path)):
+        try:
+            remove(path)
+        except OSError as e:
+            # Missing, or a folder that holds other files: leave it.
+            logger.debug(f"Left {path} in place: {e}")
+
+
+def extract_result_archive(
+    target_path: str,
+    archive_path: str,
     wf_id: str,
-    existing_zip_path: str
+    slurm_job_id: str,
 ) -> str:
-    """Move ALL SLURM results to permanent storage for preservation and importer access.
+    """Extract the results zip in PERMANENT storage for preservation and importer access.
 
     IMPORTANT: This creates PERMANENT storage for ALL workflow results (images, CSVs, 
     metadata, etc.) that should NEVER be cleaned up. This serves dual purposes:
@@ -2365,41 +2404,25 @@ def move_results_to_permanent_storage(
     - Contents: ALL result files including images, CSVs, metadata, logs, etc.
 
     This permanent storage preserves the complete scientific record and enables
-    future analysis while providing importer access to image data.
+    future analysis while providing importer access to image data. The
+    retrieval marker is written only after the extraction completed.
 
     Args:
-        slurmClient: BIOMERO SlurmClient instance.
-        slurm_job_id: SLURM job ID.
-        group_name: OMERO group name.
+        target_path: Permanent results folder that holds the zip.
+        archive_path: Path of the zip in ``target_path``.
         wf_id: Workflow UUID.
-        existing_zip_path: Path to already extracted zip file.
+        slurm_job_id: SLURM job ID.
 
     Returns:
         Path to the extracted results in PERMANENT storage.
 
     Raises:
-        RuntimeError: If move operation fails at any stage.
+        RuntimeError: If the extraction fails.
     """
-    # Get importer storage path
-    target_path = get_workflow_results_path(group_name, wf_id)
     logger.info(
         f"Creating PERMANENT storage for ALL workflow results at: {target_path}")
-
-    # Ensure target directory exists
-    os.makedirs(target_path, exist_ok=True)
-
-    # Extract zip to permanent storage
-    target_zip_path = os.path.join(
-        target_path, os.path.basename(existing_zip_path))
-
     try:
-        # Copy zip to target location if it's not already there
-        if existing_zip_path != target_zip_path:
-            shutil.copy2(existing_zip_path, target_zip_path)
-
-        # Extract zip in permanent storage
-        import zipfile
-        with zipfile.ZipFile(target_zip_path, "r") as zip_file:
+        with zipfile.ZipFile(archive_path, "r") as zip_file:
             zip_file.extractall(target_path)
 
         logger.info(
@@ -5543,7 +5566,6 @@ def runScript() -> None:
                         "with durable result content", slurm_job_id)
             else:
                 logger.info("Copying logfile from SLURM...")
-            local_tmp_storage = None
             _logfile_max_retries = 5
             _logfile_retry_delay = 10  # seconds between retries
             _logfile_attempts = (
@@ -5552,7 +5574,7 @@ def runScript() -> None:
             for _logfile_attempt in _logfile_attempts:
                 try:
                     tup = slurmClient.get_logfile_from_slurm(slurm_job_id)
-                    (local_tmp_storage, log_file, get_result) = tup
+                    _, log_file, _ = tup
                     logger.info(
                         f"Logfile copied successfully on attempt {_logfile_attempt}: {log_file}")
                     break
@@ -5569,9 +5591,6 @@ def runScript() -> None:
                             f"Logfile omero-{slurm_job_id}.log not found after "
                             f"{_logfile_max_retries} attempts: {_logfile_err}")
                         raise
-            # Ensure local_tmp_storage has trailing slash (required for copy operations)
-            if local_tmp_storage and not local_tmp_storage.endswith('/'):
-                local_tmp_storage += '/'
             if permanent_storage_path:
                 message += "\nReusing previously retrieved workflow results."
             else:
@@ -5579,14 +5598,14 @@ def runScript() -> None:
                 logger.info(f"Logfile copied successfully: {log_file}")
 
             logger.info("Extracting SLURM results...")
-            slurm_data_path, temporary_zip_file_path, filename = (
+            slurm_data_path, archive_path, filename = (
                 None, None, None)
             _bulk_zip_perm: Optional[str] = None  # set once after extraction; used for skip-list and cleanup
             extraction_error = None
             canonical_input_manifest = None
             try:
-                slurm_data_path, permanent_storage_path, temporary_zip_file_path, filename, message = extract_or_reuse_slurm_results(
-                    slurmClient, slurm_job_id, local_tmp_storage, group_name,
+                slurm_data_path, permanent_storage_path, archive_path, filename, message = extract_or_reuse_slurm_results(
+                    slurmClient, slurm_job_id, group_name,
                     wf_id, message, permanent_storage_path, omero_conn=conn)
                 message += f"\nSuccessfully extracted SLURM results: {permanent_storage_path}"
                 logger.info(
