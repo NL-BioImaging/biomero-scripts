@@ -2291,7 +2291,7 @@ def extract_slurm_results_zip(
         slurmClient, slurm_data_path, filename, permanent_storage_path)
     extract_result_archive(
         permanent_storage_path, archive_path, wf_id, slurm_job_id)
-    message += f"\nALL results moved to permanent storage: {permanent_storage_path}"
+    message += f"\nALL results extracted in permanent storage: {permanent_storage_path}"
     return slurm_data_path, permanent_storage_path, archive_path, filename, message
 
 
@@ -2329,8 +2329,7 @@ def download_result_archive(
         validate_result_archive(archive_path)
     except Exception as e:
         discard_result_archive(archive_path, results_path)
-        logger.error(f"Failed to copy/validate zip: {e}")
-        raise RuntimeError(f"Copy zip failed: {e}")
+        raise RuntimeError(f"Copy zip failed: {e}") from e
     logger.info("Successfully copied and validated zip from SLURM server")
     return archive_path
 
@@ -2376,28 +2375,32 @@ def discard_result_archive(archive_path: str, results_path: str) -> None:
         archive_path: Path of the downloaded zip.
         results_path: Results folder the zip was downloaded into.
     """
-    for remove, path in ((os.remove, archive_path), (os.rmdir, results_path)):
-        try:
-            remove(path)
-        except OSError as e:
-            # Missing, or a folder that holds other files: leave it.
-            logger.debug(f"Left {path} in place: {e}")
+    try:
+        if os.path.isfile(archive_path):
+            os.remove(archive_path)
+            logger.info(f"Removed unusable result archive: {archive_path}")
+        if os.path.isdir(results_path) and not os.listdir(results_path):
+            os.rmdir(results_path)
+            logger.info(f"Removed empty results folder: {results_path}")
+    except OSError as e:
+        # Never hide the download failure that led here.
+        logger.warning(f"Could not discard unusable result archive: {e}")
 
 
 def extract_result_archive(
     target_path: str,
     archive_path: str,
-    wf_id: str,
+    wf_id: UUID,
     slurm_job_id: str,
-) -> str:
+) -> None:
     """Extract the results zip in PERMANENT storage for preservation and importer access.
 
-    IMPORTANT: This creates PERMANENT storage for ALL workflow results (images, CSVs, 
+    IMPORTANT: This fills PERMANENT storage for ALL workflow results (images, CSVs,
     metadata, etc.) that should NEVER be cleaned up. This serves dual purposes:
     1. Data preservation: Complete workflow results archived permanently
     2. Importer access: Images available for biomero-importer processing
 
-    Creates structure: /storage/group/.analyzed/uuid/timestamp/
+    Structure: /storage/group/.analyzed/uuid/timestamp/
     - .analyzed: Marker directory for analyzed/processed results  
     - uuid: Workflow UUID for organization
     - timestamp: Ensures uniqueness for multiple imports from same workflow
@@ -2413,30 +2416,25 @@ def extract_result_archive(
         wf_id: Workflow UUID.
         slurm_job_id: SLURM job ID.
 
-    Returns:
-        Path to the extracted results in PERMANENT storage.
-
     Raises:
         RuntimeError: If the extraction fails.
     """
     logger.info(
-        f"Creating PERMANENT storage for ALL workflow results at: {target_path}")
+        f"Extracting ALL workflow results in PERMANENT storage: {target_path}")
     try:
         with zipfile.ZipFile(archive_path, "r") as zip_file:
             zip_file.extractall(target_path)
 
         logger.info(
-            f"ALL workflow results moved to PERMANENT storage: {target_path}")
-        logger.info(
-            " COMPREHENSIVE PERMANENT storage created - preserves complete workflow results")
+            f"ALL workflow results extracted in PERMANENT storage: {target_path}")
         marker_path = write_result_retrieval_marker(
             target_path, wf_id, slurm_job_id)
         logger.info(
             "Recorded completed result retrieval marker: %s", marker_path)
-        return target_path
 
     except Exception as e:
-        raise RuntimeError(f"Failed to move results to PERMANENT storage: {e}")
+        raise RuntimeError(
+            f"Failed to extract results in PERMANENT storage: {e}") from e
 
 
 def create_metadata_csv(
@@ -5598,13 +5596,12 @@ def runScript() -> None:
                 logger.info(f"Logfile copied successfully: {log_file}")
 
             logger.info("Extracting SLURM results...")
-            slurm_data_path, archive_path, filename = (
-                None, None, None)
+            slurm_data_path, filename = None, None
             _bulk_zip_perm: Optional[str] = None  # set once after extraction; used for skip-list and cleanup
             extraction_error = None
             canonical_input_manifest = None
             try:
-                slurm_data_path, permanent_storage_path, archive_path, filename, message = extract_or_reuse_slurm_results(
+                slurm_data_path, permanent_storage_path, _, filename, message = extract_or_reuse_slurm_results(
                     slurmClient, slurm_job_id, group_name,
                     wf_id, message, permanent_storage_path, omero_conn=conn)
                 message += f"\nSuccessfully extracted SLURM results: {permanent_storage_path}"
