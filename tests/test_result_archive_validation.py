@@ -14,11 +14,20 @@ import pytest
 
 ROOT = Path(os.environ.get("BIOMERO_SCRIPTS_ROOT", Path(__file__).parents[1]))
 SCRIPT = ROOT / "_data" / "SLURM_Import_Results.py"
-pytestmark = pytest.mark.skipif(
-    "zip_size < 1024" in SCRIPT.read_text(encoding="utf-8")
-    and os.getenv("BIOMERO_TEST_SMALL_ARCHIVES") != "1",
-    reason="selected source predates content-based result archive validation",
-)
+SOURCE = SCRIPT.read_text(encoding="utf-8")
+pytestmark = [
+    pytest.mark.skipif(
+        "zip_size < 1024" in SOURCE
+        and os.getenv("BIOMERO_TEST_SMALL_ARCHIVES") != "1",
+        reason="selected source predates content-based result archive validation",
+    ),
+    # Sources that download the zip straight into the results folder are
+    # covered by test_direct_result_archive.py.
+    pytest.mark.skipif(
+        "shutil.copy2(existing_zip_path, target_zip_path)" not in SOURCE,
+        reason="selected source no longer stages the results zip",
+    ),
+]
 
 
 @pytest.fixture

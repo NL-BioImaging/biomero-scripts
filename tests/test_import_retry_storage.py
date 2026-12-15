@@ -1,4 +1,5 @@
 import ast
+import inspect
 import json
 import logging
 import os
@@ -192,10 +193,14 @@ def test_import_retry_skips_slurm_retrieval_for_staged_results(tmp_path):
     archive.write_bytes(b"existing")
     extract_or_reuse = load_extract_or_reuse()
 
+    # Older sources also took the unused temporary download folder.
+    legacy = {"local_tmp_storage": None}
+    if "local_tmp_storage" not in inspect.signature(extract_or_reuse).parameters:
+        legacy = {}
     result = extract_or_reuse(
-        object(), "490", None, "system",
-        UUID("b4e4a5f8-a7a3-4a76-873b-daa164f0f3e7"),
-        "start", str(staged),
+        slurmClient=object(), slurm_job_id="490", group_name="system",
+        wf_id=UUID("b4e4a5f8-a7a3-4a76-873b-daa164f0f3e7"),
+        message="start", permanent_storage_path=str(staged), **legacy,
     )
 
     assert result[0] is None
