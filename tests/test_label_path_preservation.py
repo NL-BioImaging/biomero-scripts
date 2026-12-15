@@ -1,10 +1,15 @@
-"""Legacy label import must preserve native NGFF and provenance paths."""
+"""Legacy label import must preserve native NGFF and provenance paths.
+
+Label discovery reads the declared OME-Zarr structure (image, Plate, wells,
+fields and labels lists) instead of walking every file of a store, so it also
+finds the labels of Plate fields (NL-BioImaging/biomero-scripts#146).
+"""
 import ast
 import glob
 import json
 import logging
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List
 import uuid
 
@@ -13,46 +18,106 @@ import pytest
 
 SOURCE_ROOT = Path(os.environ.get("BIOMERO_SCRIPTS_ROOT", Path(__file__).parents[1]))
 SCRIPT = SOURCE_ROOT / "_data" / "SLURM_Import_Results.py"
+LABEL_FUNCTIONS = {"find_label_zarr_paths", "find_store_label_paths",
+                   "list_label_directories", "create_upload_orders_for_results"}
+
+
+def source_reads_ngff_metadata():
+    """Whether the source finds labels from the declared NGFF structure."""
+    return "discover_ngff_nodes" in SCRIPT.read_text(encoding="utf-8")
+
+
+def require_ngff_label_discovery():
+    """Skip for a source revision without metadata-based label discovery."""
+    if (not source_reads_ngff_metadata()
+            and os.environ.get("BIOMERO_REQUIRE_NGFF_LABEL_DISCOVERY") != "1"):
+        pytest.skip("Label discovery from NGFF metadata is not in this source revision yet")
+
+
+def shallower_namespace():
+    """The BIOMERO.shallower names the script imports, when it uses them."""
+    if not source_reads_ngff_metadata():
+        return {}
+    from biomero_shallower.discovery import discover_ngff_nodes, find_returned_zarr_stores
+    from biomero_shallower.ngff import PixelIdentityError, node_directory
+    return dict(discover_ngff_nodes=discover_ngff_nodes,
+                find_returned_zarr_stores=find_returned_zarr_stores,
+                PixelIdentityError=PixelIdentityError, node_directory=node_directory)
 
 
 def functions():
     tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
-    names = {"find_label_zarr_paths", "create_upload_orders_for_results"}
-    nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    nodes = [node for node in tree.body
+             if isinstance(node, ast.FunctionDef) and node.name in LABEL_FUNCTIONS]
     finder = next(node for node in nodes if node.name == "find_label_zarr_paths")
     if (any(isinstance(node, ast.Attribute) and node.attr == "rename" for node in ast.walk(finder))
             and os.environ.get("BIOMERO_REQUIRE_STABLE_LABEL_PATHS") != "1"):
         pytest.skip("Native label path preservation is not in this source revision yet")
     namespace = dict(os=os, glob=glob, logger=logging.getLogger(__name__),
                      List=List, Dict=Dict, Any=Any, UUID=uuid.UUID, uuid=uuid,
+                     Path=Path, PurePosixPath=PurePosixPath,
                      IMPORTER_AVAILABLE=True, SUPPORTED_IMAGE_EXTENSIONS=(".zarr",),
                      build_shallow_import_options=lambda *a, **kw: None,
-                     find_supported_image_paths=lambda base: [])
+                     find_supported_image_paths=lambda base: [],
+                     **shallower_namespace())
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SCRIPT), "exec"), namespace)
     return namespace["find_label_zarr_paths"], namespace["create_upload_orders_for_results"]
+
+
+def write_group(node, version, attrs):
+    """Write NGFF group metadata: ``.zattrs`` (v2) or ``zarr.json`` (v3)."""
+    node.mkdir(parents=True, exist_ok=True)
+    if version == 2:
+        (node / ".zgroup").write_text(json.dumps({"zarr_format": 2}))
+        (node / ".zattrs").write_text(json.dumps(attrs))
+    else:
+        (node / "zarr.json").write_text(json.dumps({
+            "zarr_format": 3, "node_type": "group",
+            "attributes": {"ome": {"version": "0.5", **attrs}}}))
+
+
+def write_image(node, version, labels=()):
+    """Write an NGFF image with one resolution array and its labels."""
+    write_group(node, version, {"multiscales": [{"datasets": [{"path": "0"}]}]})
+    (node / "0" / "c").mkdir(parents=True)
+    (node / "0" / "c" / "0").write_bytes(bytes(range(16)))
+    if labels:
+        write_group(node / "labels", version, {"labels": list(labels)})
+    for label in labels:
+        write_image(node / "labels" / label, version)
+    return node
+
+
+def write_plate(root, version, fields):
+    """Write an NGFF Plate; ``fields`` maps ``row/col/field`` to its labels."""
+    wells = sorted({field.rsplit("/", 1)[0] for field in fields})
+    write_group(root, version, {"plate": {"wells": [{"path": well} for well in wells]}})
+    for well in wells:
+        names = sorted(field.rsplit("/", 1)[1] for field in fields
+                       if field.rsplit("/", 1)[0] == well)
+        write_group(root.joinpath(*well.split("/")), version,
+                    {"well": {"images": [{"path": name} for name in names]}})
+    for field, labels in fields.items():
+        write_image(root.joinpath(*field.split("/")), version, labels)
+    return root
+
+
+def file_bytes(root):
+    return {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
 
 
 @pytest.mark.parametrize("version", [2, 3])
 @pytest.mark.parametrize("artifact", ["image.zarr", "nested/output/image.zarr"])
 @pytest.mark.parametrize("label", ["cells", "cells.zarr"])
 def test_label_order_keeps_ngff_crate_and_pixel_paths(tmp_path, version, artifact, label):
-    root = tmp_path / artifact
-    labels = root / "labels"
-    child = labels / label
-    (child / "0").mkdir(parents=True)
-    attrs = {"labels": [label], "extension": {"preserve": True}}
-    metadata_name = ".zattrs" if version == 2 else "zarr.json"
-    metadata = attrs if version == 2 else {
-        "zarr_format": 3, "node_type": "group",
-        "attributes": {"ome": {"version": "0.5", **attrs}, "outside_ome": "preserve"}}
-    (labels / metadata_name).write_text(json.dumps(metadata))
-    (child / metadata_name).write_text(json.dumps({} if version == 2 else {
-        "zarr_format": 3, "node_type": "group", "attributes": {"ome": {"version": "0.5"}}}))
-    (child / "0" / "chunk").write_bytes(bytes(range(256)))
+    # A valid single image: the same label path before and after discovery
+    # moved to the declared metadata.
+    root = write_image(tmp_path / artifact, version, labels=[label])
+    child = root / "labels" / label
     relative = child.relative_to(tmp_path).as_posix() + "/"
     crate = tmp_path / "ro-crate-metadata.json"
     crate.write_text(json.dumps({"@graph": [{"@id": relative, "@type": "Dataset"}]}))
-    before = {path.relative_to(tmp_path): path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    before = file_bytes(tmp_path)
     find_labels, build_orders = functions()
 
     orders = build_orders("fixture", "fixture", "Dataset", 1, str(tmp_path), uuid.UUID(int=1), submit=False)
@@ -62,17 +127,135 @@ def test_label_order_keeps_ngff_crate_and_pixel_paths(tmp_path, version, artifac
     assert orders[0]["Files"] == [str(child)]
     assert find_labels(str(tmp_path)) == [str(child)]  # repeat discovery is also read-only
     assert (tmp_path / json.loads(crate.read_text())["@graph"][0]["@id"]).is_dir()
-    assert {path.relative_to(tmp_path): path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == before
+    assert file_bytes(tmp_path) == before
 
 
-def test_discovery_does_not_promote_bare_or_plate_internal_nodes(tmp_path):
-    # These are not independent *.zarr/labels stores in the existing legacy path.
-    # Native Plate labels remain the lifecycle/Plate reader's responsibility.
+@pytest.mark.parametrize("version", [2, 3])
+def test_plate_field_labels_are_found_from_declared_wells_and_fields(tmp_path, version):
+    require_ngff_label_discovery()
+    plate = write_plate(tmp_path / "plate.zarr", version, {
+        "A/1/0": ["cells", "nuclei"],
+        "A/1/1": ["cells"],
+        "B/2/0": [],
+    })
+    before = file_bytes(tmp_path)
+    find_labels, build_orders = functions()
+
+    orders = build_orders("fixture", "fixture", "Screen", 1, str(tmp_path), uuid.UUID(int=1), submit=False)
+
+    expected = [str(plate / "A" / "1" / "0" / "labels" / "cells"),
+                str(plate / "A" / "1" / "0" / "labels" / "nuclei"),
+                str(plate / "A" / "1" / "1" / "labels" / "cells")]
+    assert [order["source"] for order in orders] == ["SLURM_Results_Labels"]
+    assert orders[0]["Files"] == expected
+    assert find_labels(str(tmp_path)) == expected
+    assert file_bytes(tmp_path) == before
+
+
+def test_plate_and_image_stores_are_both_searched(tmp_path):
+    require_ngff_label_discovery()
+    plate = write_plate(tmp_path / "a" / "plate.zarr", 2, {"A/1/0": ["cells"]})
+    image = write_image(tmp_path / "b" / "image.zarr", 3, labels=["cells"])
+    find_labels, _ = functions()
+
+    assert find_labels(str(tmp_path)) == [
+        str(plate / "A" / "1" / "0" / "labels" / "cells"),
+        str(image / "labels" / "cells"),
+    ]
+
+
+def test_discovery_does_not_list_array_directories(tmp_path, monkeypatch):
+    # The recursive glob listed every chunk directory of every store; reading
+    # the declared structure must not list a single directory inside a store.
+    require_ngff_label_discovery()
+    image = write_image(tmp_path / "image.zarr", 2, labels=["cells"])
+    plate = write_plate(tmp_path / "plate.zarr", 3, {"A/1/0": ["cells"]})
+    listed = []
+    real_scandir, real_listdir = os.scandir, os.listdir
+
+    def recording_scandir(path="."):
+        listed.append(Path(os.fsdecode(path)).resolve())
+        return real_scandir(path)
+
+    def recording_listdir(path="."):
+        listed.append(Path(os.fsdecode(path)).resolve())
+        return real_listdir(path)
+
+    monkeypatch.setattr(os, "scandir", recording_scandir)
+    monkeypatch.setattr(os, "listdir", recording_listdir)
+    find_labels, _ = functions()
+
+    found = find_labels(str(tmp_path))
+
+    assert len(found) == 2
+    stores = (image.resolve(), plate.resolve())
+    inside_stores = [path for path in listed
+                     if any(path == store or path.is_relative_to(store) for store in stores)]
+    assert inside_stores == []
+
+
+def test_only_declared_labels_are_found(tmp_path):
+    # NGFF declares the labels of an image in its labels list; a directory the
+    # list does not name is not one of its labels.
+    require_ngff_label_discovery()
+    image = write_image(tmp_path / "image.zarr", 2, labels=["cells"])
+    write_image(image / "labels" / "undeclared", 2)
+    find_labels, _ = functions()
+
+    assert find_labels(str(tmp_path)) == [str(image / "labels" / "cells")]
+
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_unreadable_store_falls_back_to_its_labels_directory(tmp_path, version, caplog):
+    # A store the strict NGFF reader rejects (no root image metadata here)
+    # keeps the labels the directory listing found before (#146).
+    require_ngff_label_discovery()
+    store = tmp_path / "image.zarr"
+    labels = store / "labels"
+    child = labels / "cells"
+    write_group(labels, version, {"labels": ["cells"]})
+    write_group(child, version, {})
+    (store / "labels" / "notes").mkdir()  # a directory without Zarr metadata
+    valid = write_image(tmp_path / "valid.zarr", version, labels=["cells"])
+    find_labels, _ = functions()
+
+    with caplog.at_level(logging.DEBUG, logger=__name__):
+        found = find_labels(str(tmp_path))
+
+    assert found == [str(child), str(valid / "labels" / "cells")]
+    fallback = [record for record in caplog.records if str(store / "labels") in record.getMessage()
+                and "Cannot read the OME-Zarr structure" in record.getMessage()]
+    assert [record.levelno for record in fallback] == [logging.WARNING]
+
+
+def test_consolidated_v3_image_keeps_its_labels(tmp_path):
+    # The strict reader rejects consolidated Zarr v3 metadata; such an image
+    # must still have its labels imported.
+    require_ngff_label_discovery()
+    image = write_image(tmp_path / "image.zarr", 3, labels=["cells"])
+    metadata = json.loads((image / "zarr.json").read_text())
+    metadata["consolidated_metadata"] = {"kind": "inline", "metadata": {}}
+    (image / "zarr.json").write_text(json.dumps(metadata))
+    find_labels, _ = functions()
+
+    assert find_labels(str(tmp_path)) == [str(image / "labels" / "cells")]
+
+
+def test_unreadable_plate_does_not_stop_other_stores(tmp_path):
+    require_ngff_label_discovery()
+    plate = write_plate(tmp_path / "broken.zarr", 2, {"A/1/0": ["cells"]})
+    (plate / "A" / "1" / ".zattrs").unlink()  # the well no longer lists its fields
+    image = write_image(tmp_path / "image.zarr", 2, labels=["cells"])
+    find_labels, _ = functions()
+
+    assert find_labels(str(tmp_path)) == [str(image / "labels" / "cells")]
+
+
+def test_discovery_does_not_promote_bare_labels_outside_a_store(tmp_path):
+    # A labels group outside any *.zarr store is not an importable result.
     bare = tmp_path / "labels" / "cells"
-    plate_label = tmp_path / "plate.zarr" / "A" / "1" / "0" / "labels" / "cells"
-    for child in (bare, plate_label):
-        child.mkdir(parents=True)
-        (child / ".zattrs").write_text("{}")
+    bare.mkdir(parents=True)
+    (bare / ".zattrs").write_text("{}")
     find_labels, _ = functions()
     assert find_labels(str(tmp_path)) == []
-    assert bare.is_dir() and plate_label.is_dir()
+    assert bare.is_dir()
