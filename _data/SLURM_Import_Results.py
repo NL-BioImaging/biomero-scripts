@@ -743,11 +743,9 @@ def find_label_zarr_paths(base_path: str) -> List[str]:
     """Find the label images of returned OME-Zarr stores from their metadata.
 
     Finds the outermost ``*.zarr`` stores without walking their chunks, then
-    reads the labels each image declares in its metadata (``.zattrs`` on Zarr
-    v2, ``zarr.json`` on v3): those of a single image
-    (``<store>/labels/<name>``) and those of every field of a Plate
-    (``<plate>/<row>/<col>/<field>/labels/<name>``). Paths and metadata are
-    not changed.
+    reads the labels a single image declares in its metadata (``.zattrs`` on
+    Zarr v2, ``zarr.json`` on v3), ``<store>/labels/<name>``. Paths and
+    metadata are not changed.
 
     Args:
         base_path (str): Base directory to search for Zarr stores.
@@ -764,7 +762,7 @@ def find_label_zarr_paths(base_path: str) -> List[str]:
 
 
 def find_store_label_paths(store: Path) -> List[str]:
-    """Find the label images one OME-Zarr store declares.
+    """Find the label images of a single-image OME-Zarr store.
 
     Uses the image or Plate structure the store declares, read by
     BIOMERO.shallower's ``discover_ngff_nodes``. That reader is strict: it
@@ -772,6 +770,11 @@ def find_store_label_paths(store: Path) -> List[str]:
     without a ``labels`` list or consolidated Zarr v3 metadata. Such a store
     falls back to listing ``<store>/labels``, as label discovery did before it
     read the metadata, so a single image keeps its labels.
+
+    The labels of Plate fields are left out: ``Import_Only_Labels`` would
+    replace the Plate import with one label image per field, which the
+    importer cannot place in the Screen destination (see
+    NL-BioImaging/biomero-scripts#149).
 
     Args:
         store (Path): The store directory.
@@ -784,15 +787,22 @@ def find_store_label_paths(store: Path) -> List[str]:
     except PixelIdentityError as exc:
         logger.warning(
             f"Cannot read the OME-Zarr structure of {store}: {exc}. Looking "
-            f"for label images in {store / 'labels'} only; labels of Plate "
-            f"fields in this store are not found")
+            f"for label images in {store / 'labels'} only")
         return list_label_directories(store)
     # The importer recognizes Zarr through the containing *.zarr path.
     # Renaming internal nodes breaks NGFF and RO-Crate references, even when
     # pixel data is unchanged, so label paths are returned as they are.
+    label_nodes = [node for node in ngff_nodes if node.role == "label"]
+    image_label_nodes = [
+        node for node in label_nodes if node.parent_image_node_path == "."]
+    plate_field_label_count = len(label_nodes) - len(image_label_nodes)
+    if plate_field_label_count:
+        logger.info(
+            f"Not importing {plate_field_label_count} label image(s) of "
+            f"Plate fields in {store}: the Plate itself is imported instead")
     label_paths = [
         str(node_directory(store, node.node_path))
-        for node in ngff_nodes if node.role == "label"
+        for node in image_label_nodes
     ]
     for label_path in label_paths:
         logger.debug(f"Found label zarr: {label_path}")
