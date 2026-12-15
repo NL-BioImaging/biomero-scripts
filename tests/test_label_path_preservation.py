@@ -1,8 +1,9 @@
 """Legacy label import must preserve native NGFF and provenance paths.
 
 Label discovery reads the declared OME-Zarr structure (image, Plate, wells,
-fields and labels lists) instead of walking every file of a store, so it also
-finds the labels of Plate fields (NL-BioImaging/biomero-scripts#146).
+fields and labels lists) instead of walking every file of a store
+(NL-BioImaging/biomero-scripts#146). The labels of Plate fields stay out of the
+label order, so a Plate result keeps its Plate import (#149).
 """
 import ast
 import glob
@@ -45,7 +46,7 @@ def shallower_namespace():
                 PixelIdentityError=PixelIdentityError, node_directory=node_directory)
 
 
-def functions():
+def functions(find_supported_image_paths=lambda base: []):
     tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
     nodes = [node for node in tree.body
              if isinstance(node, ast.FunctionDef) and node.name in LABEL_FUNCTIONS]
@@ -58,7 +59,7 @@ def functions():
                      Path=Path, PurePosixPath=PurePosixPath,
                      IMPORTER_AVAILABLE=True, SUPPORTED_IMAGE_EXTENSIONS=(".zarr",),
                      build_shallow_import_options=lambda *a, **kw: None,
-                     find_supported_image_paths=lambda base: [],
+                     find_supported_image_paths=find_supported_image_paths,
                      **shallower_namespace())
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SCRIPT), "exec"), namespace)
     return namespace["find_label_zarr_paths"], namespace["create_upload_orders_for_results"]
@@ -131,7 +132,10 @@ def test_label_order_keeps_ngff_crate_and_pixel_paths(tmp_path, version, artifac
 
 
 @pytest.mark.parametrize("version", [2, 3])
-def test_plate_field_labels_are_found_from_declared_wells_and_fields(tmp_path, version):
+def test_plate_result_keeps_its_plate_import_without_field_label_orders(tmp_path, version, caplog):
+    # Import_Only_Labels is always true from Run_Workflow. Field labels would
+    # replace the Plate import with label images the importer cannot place in
+    # a Screen, so a Plate with field labels is imported as the Plate (#149).
     require_ngff_label_discovery()
     plate = write_plate(tmp_path / "plate.zarr", version, {
         "A/1/0": ["cells", "nuclei"],
@@ -139,28 +143,31 @@ def test_plate_field_labels_are_found_from_declared_wells_and_fields(tmp_path, v
         "B/2/0": [],
     })
     before = file_bytes(tmp_path)
-    find_labels, build_orders = functions()
+    find_labels, build_orders = functions(lambda base: [str(plate)])
 
-    orders = build_orders("fixture", "fixture", "Screen", 1, str(tmp_path), uuid.UUID(int=1), submit=False)
+    with caplog.at_level(logging.DEBUG, logger=__name__):
+        orders = build_orders("fixture", "fixture", "Screen", 1, str(tmp_path),
+                              uuid.UUID(int=1), submit=False)
 
-    expected = [str(plate / "A" / "1" / "0" / "labels" / "cells"),
-                str(plate / "A" / "1" / "0" / "labels" / "nuclei"),
-                str(plate / "A" / "1" / "1" / "labels" / "cells")]
-    assert [order["source"] for order in orders] == ["SLURM_Results_Labels"]
-    assert orders[0]["Files"] == expected
-    assert find_labels(str(tmp_path)) == expected
+    assert [(order["source"], order["Files"]) for order in orders] == [
+        ("SLURM_Results", [str(plate)])]
+    assert find_labels(str(tmp_path)) == []
+    skipped = [record for record in caplog.records
+               if "Not importing 3 label image(s) of Plate fields" in record.getMessage()]
+    assert [record.levelno for record in skipped][:1] == [logging.INFO]
     assert file_bytes(tmp_path) == before
 
 
-def test_plate_and_image_stores_are_both_searched(tmp_path):
+def test_image_labels_are_found_next_to_a_plate(tmp_path):
     require_ngff_label_discovery()
-    plate = write_plate(tmp_path / "a" / "plate.zarr", 2, {"A/1/0": ["cells"]})
-    image = write_image(tmp_path / "b" / "image.zarr", 3, labels=["cells"])
+    write_plate(tmp_path / "a" / "plate.zarr", 2, {"A/1/0": ["cells"]})
+    first = write_image(tmp_path / "b" / "first.zarr", 3, labels=["cells"])
+    second = write_image(tmp_path / "c" / "second.zarr", 2, labels=["nuclei"])
     find_labels, _ = functions()
 
     assert find_labels(str(tmp_path)) == [
-        str(plate / "A" / "1" / "0" / "labels" / "cells"),
-        str(image / "labels" / "cells"),
+        str(first / "labels" / "cells"),
+        str(second / "labels" / "nuclei"),
     ]
 
 
@@ -187,7 +194,7 @@ def test_discovery_does_not_list_array_directories(tmp_path, monkeypatch):
 
     found = find_labels(str(tmp_path))
 
-    assert len(found) == 2
+    assert found == [str(image / "labels" / "cells")]
     stores = (image.resolve(), plate.resolve())
     inside_stores = [path for path in listed
                      if any(path == store or path.is_relative_to(store) for store in stores)]
@@ -213,7 +220,9 @@ def test_unreadable_store_falls_back_to_its_labels_directory(tmp_path, version, 
     store = tmp_path / "image.zarr"
     labels = store / "labels"
     child = labels / "cells"
-    write_group(labels, version, {"labels": ["cells"]})
+    other = labels / "nuclei"
+    write_group(labels, version, {"labels": ["nuclei", "cells"]})
+    write_group(other, version, {})  # written first, found in sorted order
     write_group(child, version, {})
     (store / "labels" / "notes").mkdir()  # a directory without Zarr metadata
     valid = write_image(tmp_path / "valid.zarr", version, labels=["cells"])
@@ -222,7 +231,7 @@ def test_unreadable_store_falls_back_to_its_labels_directory(tmp_path, version, 
     with caplog.at_level(logging.DEBUG, logger=__name__):
         found = find_labels(str(tmp_path))
 
-    assert found == [str(child), str(valid / "labels" / "cells")]
+    assert found == [str(child), str(other), str(valid / "labels" / "cells")]
     fallback = [record for record in caplog.records if str(store / "labels") in record.getMessage()
                 and "Cannot read the OME-Zarr structure" in record.getMessage()]
     assert [record.levelno for record in fallback] == [logging.WARNING]
