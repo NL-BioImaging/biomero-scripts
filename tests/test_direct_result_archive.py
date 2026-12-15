@@ -97,6 +97,8 @@ class FakeSlurm(SimpleNamespace):
         self.downloads.append((directory, remote))
         if self.failure is not None:
             raise self.failure
+        if self.archive_bytes is None:
+            return  # a download that reported success but wrote nothing
         name = remote.rsplit("/", 1)[-1] + ".zip"
         Path(directory, name).write_bytes(self.archive_bytes)
 
@@ -183,6 +185,24 @@ def test_unusable_archive_leaves_no_results_folder(retrieval, contents, message)
 
     with pytest.raises(RuntimeError, match=message):
         retrieval.run(FakeSlurm(archive_bytes))
+
+    assert not retrieval.results.exists()
+
+
+def test_small_valid_archive_is_accepted(retrieval):
+    """A compressible result can zip to well under 1 KB; that is not an error."""
+    payload = b"II*\x00" + bytes(6144)
+    archive_bytes = make_archive({"result.tif": payload})
+    assert len(archive_bytes) < 1024
+
+    retrieval.run(FakeSlurm(archive_bytes))
+
+    assert (retrieval.results / "result.tif").read_bytes() == payload
+
+
+def test_missing_archive_after_download_leaves_no_results_folder(retrieval):
+    with pytest.raises(RuntimeError, match="not found"):
+        retrieval.run(FakeSlurm())
 
     assert not retrieval.results.exists()
 
