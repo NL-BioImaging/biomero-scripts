@@ -2272,7 +2272,6 @@ def extract_slurm_results_zip(
     logger.info(f"Zipping data from {slurm_data_path} as {filename}")
 
     # Zip data on SLURM server
-    build_started_at = time.monotonic()
     zip_result = slurmClient.zip_data_on_slurm_server(
         slurm_data_path, filename)
     if not zip_result.ok:
@@ -2292,8 +2291,6 @@ def extract_slurm_results_zip(
         raise RuntimeError(error_msg)
 
     logger.info("Successfully zipped data on SLURM server")
-    log_retrieval_step_timing(
-        "remote archive build", time.monotonic() - build_started_at)
 
     # Resolve the results folder first: a configuration error then fails
     # before the download, not after it.
@@ -2339,28 +2336,18 @@ def download_result_archive(
     archive_path = os.path.join(staging_path, f"{filename}.zip")
     logger.info(f"Downloading result archive to local storage: {staging_path}")
     try:
-        download_started_at = time.monotonic()
         slurmClient.copy_zip_locally(
             staging_path, f"{slurm_data_path}/{filename}")
-        download_seconds = time.monotonic() - download_started_at
-        validation_started_at = time.monotonic()
-        file_count = validate_result_archive(archive_path)
-        validation_seconds = time.monotonic() - validation_started_at
+        logger.info(f"Download of result archive finished: {archive_path}")
+        validate_result_archive(archive_path)
     except Exception as e:
         remove_staged_result_archive(archive_path)
         raise RuntimeError(f"Copy zip failed: {e}") from e
     logger.info("Successfully copied and validated zip from SLURM server")
-    # The file count is known only once the archive has been opened, so the
-    # download line is logged after the validation.
-    archive_bytes = os.path.getsize(archive_path)
-    log_retrieval_step_timing(
-        "download", download_seconds, archive_bytes, file_count)
-    log_retrieval_step_timing(
-        "validation", validation_seconds, archive_bytes, file_count)
     return archive_path
 
 
-def validate_result_archive(archive_path: str) -> int:
+def validate_result_archive(archive_path: str) -> None:
     """Check that a downloaded results zip is readable and holds files.
 
     Small or highly compressible results can form a valid sub-KB ZIP, so the
@@ -2369,12 +2356,10 @@ def validate_result_archive(archive_path: str) -> int:
     Args:
         archive_path: Path of the downloaded zip.
 
-    Returns:
-        Number of files in the zip, not counting directory entries.
-
     Raises:
         RuntimeError: If the zip is missing, unreadable or holds no files.
     """
+    logger.debug(f"Validating result archive: {archive_path}")
     if not os.path.exists(archive_path):
         raise RuntimeError(f"Copied zip file not found: {archive_path}")
     try:
@@ -2394,34 +2379,8 @@ def validate_result_archive(archive_path: str) -> int:
             "SLURM transfer failed: Zip contains only directories, no actual "
             "files. Check if the original image export completed successfully.")
     logger.info(
-        f"Zip validation successful: {len(meaningful_files)} files found")
-    return len(meaningful_files)
-
-
-def log_retrieval_step_timing(
-    step: str,
-    seconds: float,
-    byte_count: Optional[int] = None,
-    file_count: Optional[int] = None,
-) -> None:
-    """Log at INFO how long one step of the result retrieval took.
-
-    biomero-scripts#129 measured the archive copy and the extraction as one
-    block; one line per step shows where the time of a large run goes.
-
-    Args:
-        step: Name of the step, such as ``download``.
-        seconds: Duration of the step.
-        byte_count: Bytes the step handled, if known.
-        file_count: Files the step handled, if known.
-    """
-    counts = []
-    if byte_count is not None:
-        counts.append(f"{byte_count} bytes")
-    if file_count is not None:
-        counts.append(f"{file_count} files")
-    details = f" ({', '.join(counts)})" if counts else ""
-    logger.info(f"Result retrieval timing: {step} took {seconds:.1f} s{details}")
+        f"Zip validation successful: {len(meaningful_files)} files found, "
+        f"{os.path.getsize(archive_path)} bytes")
 
 
 def copy_result_archive(staged_archive_path: str, results_path: str) -> str:
@@ -2442,16 +2401,13 @@ def copy_result_archive(staged_archive_path: str, results_path: str) -> str:
     logger.info(f"Copying result archive to permanent storage: {results_path}")
     try:
         os.makedirs(results_path, exist_ok=True)
-        copy_started_at = time.monotonic()
         shutil.copy2(staged_archive_path, archive_path)
     except OSError as e:
         raise RuntimeError(
             f"Failed to copy results to PERMANENT storage: {e}") from e
-    log_retrieval_step_timing(
-        "copy",
-        time.monotonic() - copy_started_at,
-        os.path.getsize(archive_path),
-    )
+    logger.info(
+        f"Copied result archive to permanent storage: {archive_path}, "
+        f"{os.path.getsize(archive_path)} bytes")
     return archive_path
 
 
@@ -2505,20 +2461,15 @@ def extract_result_archive(
     logger.info(
         f"Extracting ALL workflow results in PERMANENT storage: {target_path}")
     try:
-        extraction_started_at = time.monotonic()
         with zipfile.ZipFile(archive_path, "r") as zip_file:
             zip_file.extractall(target_path)
             extracted_files = [
                 member for member in zip_file.infolist() if not member.is_dir()]
-        log_retrieval_step_timing(
-            "extraction",
-            time.monotonic() - extraction_started_at,
-            sum(member.file_size for member in extracted_files),
-            len(extracted_files),
-        )
 
         logger.info(
-            f"ALL workflow results extracted in PERMANENT storage: {target_path}")
+            f"ALL workflow results extracted in PERMANENT storage: {target_path}, "
+            f"{len(extracted_files)} files, "
+            f"{sum(member.file_size for member in extracted_files)} bytes")
         marker_path = write_result_retrieval_marker(
             target_path, wf_id, slurm_job_id)
         logger.info(
