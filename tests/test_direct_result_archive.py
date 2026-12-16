@@ -33,9 +33,14 @@ import pytest
 ROOT = Path(os.environ.get("BIOMERO_SCRIPTS_ROOT", Path(__file__).parents[1]))
 SCRIPT = ROOT / "_data" / "SLURM_Import_Results.py"
 SOURCE = SCRIPT.read_text(encoding="utf-8")
+# Sources that stage the download in local temporary storage, before and
+# after the staging copy moved into copy_result_archive. The direct download
+# is step 4 of the plan on BIOMERO.shallower#23 and comes back only once the
+# download can resume; tests/test_staged_result_archive.py covers staging.
 STAGING_COPY = "shutil.copy2(existing_zip_path, target_zip_path)"
+STAGED_COPY_STEP = "def copy_result_archive("
 pytestmark = pytest.mark.skipif(
-    STAGING_COPY in SOURCE
+    (STAGING_COPY in SOURCE or STAGED_COPY_STEP in SOURCE)
     and os.getenv("BIOMERO_TEST_DIRECT_RESULT_ARCHIVE") != "1",
     reason="selected source still copies the results zip via a staging folder",
 )
