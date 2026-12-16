@@ -259,8 +259,8 @@ def test_each_retrieval_step_logs_its_start_and_end(
 
     The log timestamps give each step's duration once every step logs its
     start and its end, with the bytes or files it handled. The fakes log
-    when the download, copy and extraction really finish, so an end line
-    logged before its step is done is caught.
+    when the archive build, download, copy and extraction really finish, so
+    an end line logged before its step is done is caught.
     """
     fake_log = logging.getLogger("fake-steps")
 
@@ -282,17 +282,21 @@ def test_each_retrieval_step_logs_its_start_and_end(
     caplog.set_level(logging.DEBUG)
 
     slurm = FakeSlurm(archive_bytes)
+    slurm.zip_data_on_slurm_server = logs_when_done(
+        slurm.zip_data_on_slurm_server, "build done")
     slurm.copy_zip_locally = logs_when_done(slurm.copy_zip_locally, "download done")
 
     retrieval.run(slurm)
 
     steps = [
         (logging.INFO, "Zipping data from /scratch/job as 123_out"),
+        (logging.INFO, "build done"),
         (logging.INFO, "Successfully zipped data on SLURM server"),
         (logging.INFO,
          f"Downloading result archive to local storage: {retrieval.staging}"),
         (logging.INFO, "download done"),
-        (logging.INFO, f"Download of result archive finished: {staged}"),
+        (logging.INFO, f"Download of result archive finished: {staged}, "
+                       f"{len(archive_bytes)} bytes"),
         (logging.DEBUG, f"Validating result archive: {staged}"),
         (logging.INFO, f"Zip validation successful: {len(RESULT_FILES)} files "
                        f"found, {len(archive_bytes)} bytes"),
