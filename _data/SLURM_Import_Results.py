@@ -2295,9 +2295,11 @@ def extract_slurm_results_zip(
     log_retrieval_step_timing(
         "remote archive build", time.monotonic() - build_started_at)
 
+    # Resolve the results folder first: a configuration error then fails
+    # before the download, not after it.
+    permanent_storage_path = get_workflow_results_path(group_name, wf_id)
     staged_archive_path = download_result_archive(
         slurmClient, slurm_data_path, filename, local_tmp_storage)
-    permanent_storage_path = get_workflow_results_path(group_name, wf_id)
     try:
         archive_path = copy_result_archive(
             staged_archive_path, permanent_storage_path)
@@ -2376,7 +2378,7 @@ def validate_result_archive(archive_path: str) -> int:
     if not os.path.exists(archive_path):
         raise RuntimeError(f"Copied zip file not found: {archive_path}")
     try:
-        with zipfile.ZipFile(archive_path, 'r') as zip_ref:
+        with zipfile.ZipFile(archive_path, "r") as zip_ref:
             file_list = zip_ref.namelist()
     except zipfile.BadZipFile as zip_e:
         raise RuntimeError(
@@ -2386,7 +2388,7 @@ def validate_result_archive(archive_path: str) -> int:
             "SLURM transfer failed: Zip file contains no files. Check if the "
             "original image export completed successfully.")
     meaningful_files = [
-        f for f in file_list if not f.endswith('/') and f.strip()]
+        f for f in file_list if not f.endswith("/") and f.strip()]
     if not meaningful_files:
         raise RuntimeError(
             "SLURM transfer failed: Zip contains only directories, no actual "
