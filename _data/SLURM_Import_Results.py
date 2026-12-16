@@ -2338,7 +2338,11 @@ def download_result_archive(
     try:
         slurmClient.copy_zip_locally(
             staging_path, f"{slurm_data_path}/{filename}")
-        logger.info(f"Download of result archive finished: {archive_path}")
+        # A missing archive is reported by the validation below.
+        if os.path.isfile(archive_path):
+            logger.info(
+                f"Download of result archive finished: {archive_path}, "
+                f"{os.path.getsize(archive_path)} bytes")
         validate_result_archive(archive_path)
     except Exception as e:
         remove_staged_result_archive(archive_path)
@@ -2421,6 +2425,9 @@ def remove_staged_result_archive(staged_archive_path: str) -> None:
         if os.path.isfile(staged_archive_path):
             os.remove(staged_archive_path)
             logger.info(f"Removed staged result archive: {staged_archive_path}")
+        else:
+            logger.debug(
+                f"No staged result archive to remove: {staged_archive_path}")
     except OSError as e:
         # Never hide the result or the failure of the retrieval.
         logger.warning(f"Could not remove staged result archive: {e}")
@@ -2473,7 +2480,7 @@ def extract_result_archive(
         marker_path = write_result_retrieval_marker(
             target_path, wf_id, slurm_job_id)
         logger.info(
-            "Recorded completed result retrieval marker: %s", marker_path)
+            f"Recorded completed result retrieval marker: {marker_path}")
 
     except Exception as e:
         raise RuntimeError(
@@ -5626,8 +5633,7 @@ def runScript() -> None:
                             f"Logfile omero-{slurm_job_id}.log not yet available on SLURM "
                             f"(attempt {_logfile_attempt}/{_logfile_max_retries}), "
                             f"retrying in {_logfile_retry_delay}s...")
-                        import time as _timesleep
-                        _timesleep.sleep(_logfile_retry_delay)
+                        time.sleep(_logfile_retry_delay)
                     else:
                         logger.error(
                             f"Logfile omero-{slurm_job_id}.log not found after "
@@ -5693,7 +5699,7 @@ def runScript() -> None:
                         shutil.copy2(log_file, log_dest)
                     log_to_upload = log_dest  # prefer permanent path for in-place import
                     logger.info(f"Workflow log available in permanent storage: {log_dest}")
-                    message += f"\nLog file available in permanent storage."
+                    message += "\nLog file available in permanent storage."
                 except Exception as _log_copy_err:
                     logger.warning(
                         f"Failed to copy log file to permanent storage: {_log_copy_err}")
