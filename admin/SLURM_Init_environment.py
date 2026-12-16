@@ -639,32 +639,32 @@ def format_duration(seconds: float) -> str:
     return f"{minutes} min {remaining_seconds} s"
 
 
-def update_analytics_views(slurm_client: SlurmClient, reset_view_tables: bool) -> str:
-    """Rebuild or catch up the analytics views and report how long it took.
+def initialize_analytics_views(slurm_client: SlurmClient, reset_view_tables: bool) -> str:
+    """Start the analytics views, rebuilding them when asked, and report it.
 
     A rebuild drops the view tables and replays the whole event history, which
-    can take longer than the OMERO session timeout on a long history.
+    can take longer than the OMERO session timeout on a long history. Without
+    a rebuild, the views keep their content and catch up at the next workflow
+    event.
 
     Args:
         slurm_client (SlurmClient): The connected Slurm client.
-        reset_view_tables (bool): Drop and rebuild the views instead of
-            continuing from their tracking position.
+        reset_view_tables (bool): Drop and rebuild the views.
 
     Returns:
-        str: One line for the script's Message with the duration.
+        str: One line for the script's Message.
     """
-    if reset_view_tables:
-        action = "rebuilt"
-        logger.info("Rebuilding the analytics views from the event history; "
-                    "this can take a long time on a long history")
-    else:
-        action = "updated"
-        logger.info("Updating the analytics views from their tracking position")
+    if not reset_view_tables:
+        logger.info("Keeping the analytics views; they catch up at the next workflow event")
+        slurm_client.initialize_analytics_system(reset_tables=False)
+        return "Analytics views kept; they catch up at the next workflow event."
+    logger.info("Rebuilding the analytics views from the event history; "
+                "this can take a long time on a long history")
     started = monotonic()
-    slurm_client.initialize_analytics_system(reset_tables=reset_view_tables)
+    slurm_client.initialize_analytics_system(reset_tables=True)
     duration = format_duration(monotonic() - started)
-    logger.info(f"Analytics views {action} in {duration}")
-    return f"Analytics views {action} in {duration}."
+    logger.info(f"Analytics views rebuilt in {duration}")
+    return f"Analytics views rebuilt in {duration}."
 
 
 def find_unfinished_workflows(session: Session) -> list:
@@ -739,7 +739,9 @@ def choose_view_reset(slurm_client: SlurmClient, reset_requested: bool,
     logger.warning(f"Skipping the analytics view rebuild: {count} workflows are unfinished:\n"
                    f"{format_unfinished_workflows(unfinished)}")
     return False, (f"\nAnalytics view rebuild skipped: {count} workflows are unfinished. "
-                   f"Rerun Slurm Init when they have finished, or tick '{FORCE_VIEW_REBUILD_INPUT}'.\n"
+                   "A workflow whose process stopped, or a view left by an interrupted rebuild, "
+                   "can show as unfinished: check the list, and if none of them still runs, "
+                   f"tick '{FORCE_VIEW_REBUILD_INPUT}'. Otherwise rerun Slurm Init when they have finished.\n"
                    f"{format_unfinished_workflows(unfinished, UNFINISHED_WORKFLOWS_IN_MESSAGE)}")
 
 
@@ -923,10 +925,10 @@ def runScript():
                     image_array_id = slurmClient.setup_container_images(
                         extra_image_specs=converter_specs)
 
-                    # 5. Rebuild or update the analytics views
+                    # 5. Start the analytics views, rebuilding them when allowed
                     reset_tables, rebuild_note = choose_view_reset(
                         slurmClient, reset_view_tables, force_view_rebuild)
-                    analytics_message = '\n' + update_analytics_views(
+                    analytics_message = '\n' + initialize_analytics_views(
                         slurmClient, reset_tables) + rebuild_note
                 image_status = slurmClient.get_image_pull_status()
                 message = (
