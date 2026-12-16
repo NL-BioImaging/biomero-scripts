@@ -213,7 +213,7 @@ class AnalyticsDatabase:
 
 
 def load_init_script(clock, events, rebuild_seconds, inputs, admin=True,
-                     workflow_statuses=()):
+                     workflow_statuses=(), track_workflows=True):
     """Run Init's runScript with fake OMERO, Slurm and tracker boundaries."""
     tree = ast.parse(INIT_SCRIPT.read_text(encoding="utf-8"))
     definitions = [node for node in tree.body
@@ -227,6 +227,7 @@ def load_init_script(clock, events, rebuild_seconds, inputs, admin=True,
     session = ExpiringSession(clock, events)
     client = FakeScriptClient(session, inputs)
     slurm_client = FakeSlurmClient(clock, events, rebuild_seconds)
+    slurm_client.track_workflows = track_workflows
 
     def from_config(configfile=""):
         events.append(("SlurmClient.from_config",))
@@ -286,11 +287,15 @@ def test_init_finishes_a_rebuild_longer_than_the_session_timeout(monkeypatch):
     assert client.closed
 
 
-def test_init_reports_how_long_updating_the_views_took(monkeypatch):
-    client, _, _ = run_init(monkeypatch, 65, init_inputs(rebuild=False))
+def test_init_without_rebuild_says_the_views_are_kept(monkeypatch):
+    # Without a rebuild the views catch up at the next workflow event, not in
+    # Init, so Init claims no update and no duration.
+    client, events, _ = run_init(monkeypatch, 65, init_inputs(rebuild=False))
 
     message = client.outputs[biomero_constants.results.MESSAGE_OUTPUT]
-    assert "Analytics views updated in 1 min 5 s" in message
+    assert "Analytics views kept; they catch up at the next workflow event." in message
+    assert " in 1 min 5 s" not in message
+    assert ("initialize_analytics_system", True) not in events
 
 
 def test_init_enables_keepalive_before_building_the_slurm_client(monkeypatch):
@@ -363,7 +368,8 @@ def test_init_skips_the_rebuild_while_workflows_are_unfinished(monkeypatch):
     unfinished_ids = namespace["EngineManager"].workflow_ids[2:]
     assert ("initialize_analytics_system", False) in events
     assert ("initialize_analytics_system", True) not in events
-    assert "Analytics views updated in" in message
+    assert "Analytics views kept" in message
+    assert "if none of them still runs" in message
     assert "Analytics view rebuild skipped: 2 workflows are unfinished" in message
     assert FORCE_INPUT in message
     assert f"{unfinished_ids[0]} (workflow-2, RUNNING, user 3)" in message
@@ -387,6 +393,22 @@ def test_init_rebuilds_with_unfinished_workflows_when_forced(monkeypatch):
 
     assert ("initialize_analytics_system", True) in events
     assert "Rebuilt although 1 workflows were unfinished (forced)." in message_of(client)
+
+
+def test_init_rebuilds_without_a_workflow_check_when_tracking_is_off(monkeypatch):
+    monkeypatch.delenv("IMPORTER_ENABLED", raising=False)
+    clock, events = SessionClock(), []
+    namespace, client = load_init_script(clock, events, 0, init_inputs(),
+                                         workflow_statuses=("RUNNING",),
+                                         track_workflows=False)
+    database = namespace["EngineManager"]
+    database.get_session = Mock(side_effect=AssertionError("no view to query"))
+
+    namespace["runScript"]()
+
+    assert ("initialize_analytics_system", True) in events
+    database.get_session.assert_not_called()
+    assert "Analytics views rebuilt in" in message_of(client)
 
 
 def test_init_logs_why_it_skips_the_rebuild(monkeypatch, caplog):
