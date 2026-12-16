@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Optional
+from typing import List, Optional
 from unittest.mock import Mock, patch
 
 import pytest
@@ -57,7 +57,7 @@ adapter.__dict__.update(constants=biomero_constants, json=json, Path=Path, Metad
                         AggregateNotFoundError=AggregateNotFoundError,
                         detached_mode_enabled=lambda: False,
                         NAMESPACE="biomero/workflow", plan_metadata_refresh=Mock(),
-                        dataclass=dataclass, Optional=Optional,
+                        dataclass=dataclass, List=List, Optional=Optional,
                         SCRIPT_CLIENT_KEEPALIVE_SECONDS=60)
 sys.modules[adapter.__name__] = adapter
 exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"),

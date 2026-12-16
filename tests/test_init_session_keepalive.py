@@ -8,16 +8,21 @@ background keepalive before that step and read their inputs before it.
 import ast
 import logging
 import os
+import uuid
+from datetime import datetime, timedelta
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Optional
+from typing import List, Optional
 from unittest.mock import Mock
 
 import pytest
 
 import biomero.constants as biomero_constants
+from biomero.database import WorkflowProgressView
+from sqlalchemy import create_engine, or_
+from sqlalchemy.orm import Session
 
 
 SOURCE_ROOT = Path(os.environ.get(
@@ -150,6 +155,7 @@ class FakeSlurmClient:
         self.events = events
         self.rebuild_seconds = rebuild_seconds
         self.remote_shallow_zarr = False
+        self.track_workflows = True
         self.analytics_rebuild_days_ago = None
         self.analytics_rebuild_start_time = None
 
@@ -185,14 +191,36 @@ class FakeSlurmClient:
         return {"cellpose": ["v1"]}, []
 
 
-def load_init_script(clock, events, rebuild_seconds, inputs, admin=True):
+class AnalyticsDatabase:
+    """Stand-in for core's EngineManager over an in-memory progress view."""
+
+    def __init__(self, workflow_statuses=()):
+        self.engine = create_engine("sqlite://")
+        WorkflowProgressView.__table__.create(self.engine)
+        self.workflow_ids = []
+        started = datetime(2026, 12, 1)
+        with Session(self.engine) as session:
+            for index, status in enumerate(workflow_statuses):
+                workflow_id = uuid.uuid4()
+                self.workflow_ids.append(workflow_id)
+                session.add(WorkflowProgressView(
+                    workflow_id=workflow_id, status=status, name=f"workflow-{index}",
+                    user=3, start_time=started + timedelta(minutes=index)))
+            session.commit()
+
+    def get_session(self):
+        return Session(self.engine)
+
+
+def load_init_script(clock, events, rebuild_seconds, inputs, admin=True,
+                     workflow_statuses=()):
     """Run Init's runScript with fake OMERO, Slurm and tracker boundaries."""
     tree = ast.parse(INIT_SCRIPT.read_text(encoding="utf-8"))
     definitions = [node for node in tree.body
                    if isinstance(node, (ast.FunctionDef, ast.ClassDef, ast.Assign))]
     namespace = {"__name__": "slurm_init_under_test", "logging": logging,
                  "os": os, "Path": Path, "contextmanager": contextmanager,
-                 "dataclass": dataclass, "Optional": Optional}
+                 "dataclass": dataclass, "List": List, "Optional": Optional}
     exec(compile(ast.Module(body=definitions, type_ignores=[]),
                  str(INIT_SCRIPT), "exec"), namespace)
 
@@ -223,17 +251,21 @@ def load_init_script(clock, events, rebuild_seconds, inputs, admin=True):
         get_metadata_workflow_choices=Mock(return_value=[]),
         logger=logging.getLogger(__name__),
         monotonic=clock,
+        EngineManager=AnalyticsDatabase(workflow_statuses),
+        WorkflowProgressView=WorkflowProgressView,
+        or_=or_,
     )
     return namespace, client
 
 
-def run_init(monkeypatch, rebuild_seconds, inputs):
+def run_init(monkeypatch, rebuild_seconds, inputs, workflow_statuses=()):
     monkeypatch.delenv("IMPORTER_ENABLED", raising=False)
     monkeypatch.delenv("BIOMERO_SHALLOW_ZARR", raising=False)
     clock, events = SessionClock(), []
-    namespace, client = load_init_script(clock, events, rebuild_seconds, inputs)
+    namespace, client = load_init_script(clock, events, rebuild_seconds, inputs,
+                                         workflow_statuses=workflow_statuses)
     namespace["runScript"]()
-    return client, events
+    return client, events, namespace
 
 
 def init_inputs(rebuild=True):
@@ -245,7 +277,7 @@ def first_index(events, name):
 
 
 def test_init_finishes_a_rebuild_longer_than_the_session_timeout(monkeypatch):
-    client, events = run_init(monkeypatch, SLOW_REBUILD_SECONDS, init_inputs())
+    client, events, _ = run_init(monkeypatch, SLOW_REBUILD_SECONDS, init_inputs())
 
     message = client.outputs[biomero_constants.results.MESSAGE_OUTPUT]
     assert "Analytics views rebuilt in 34 min 0 s" in message
@@ -255,14 +287,14 @@ def test_init_finishes_a_rebuild_longer_than_the_session_timeout(monkeypatch):
 
 
 def test_init_reports_how_long_updating_the_views_took(monkeypatch):
-    client, _ = run_init(monkeypatch, 65, init_inputs(rebuild=False))
+    client, _, _ = run_init(monkeypatch, 65, init_inputs(rebuild=False))
 
     message = client.outputs[biomero_constants.results.MESSAGE_OUTPUT]
     assert "Analytics views updated in 1 min 5 s" in message
 
 
 def test_init_enables_keepalive_before_building_the_slurm_client(monkeypatch):
-    _, events = run_init(monkeypatch, 0, init_inputs())
+    _, events, _ = run_init(monkeypatch, 0, init_inputs())
 
     keepalive_index = first_index(events, "enableKeepAlive")
     assert events[keepalive_index] == ("enableKeepAlive", 60)
@@ -271,7 +303,7 @@ def test_init_enables_keepalive_before_building_the_slurm_client(monkeypatch):
 
 
 def test_init_reads_every_input_before_the_rebuild(monkeypatch):
-    _, events = run_init(monkeypatch, 0, init_inputs())
+    _, events, _ = run_init(monkeypatch, 0, init_inputs())
 
     rebuild_index = first_index(events, "initialize_analytics_system")
     inputs_read_after_rebuild = [
@@ -280,6 +312,88 @@ def test_init_reads_every_input_before_the_rebuild(monkeypatch):
         event[1] for event in events[:rebuild_index] if event[0] == "getInput"}
     assert inputs_read_after_rebuild == []
     assert set(METADATA_INPUTS) <= inputs_read_before_rebuild
+
+
+def test_init_rejects_invalid_metadata_inputs_without_slurm_setup(monkeypatch):
+    monkeypatch.delenv("IMPORTER_ENABLED", raising=False)
+    clock, events = SessionClock(), []
+    inputs = {**init_inputs(), "Metadata Workers": 9}
+    namespace, client = load_init_script(clock, events, 0, inputs)
+
+    with pytest.raises(ValueError, match="workers"):
+        namespace["runScript"]()
+
+    assert ("SlurmClient.from_config",) not in events
+    assert client.closed
+
+
+def test_init_refreshes_metadata_without_slurm(monkeypatch):
+    client, events, _ = run_init(monkeypatch, 0, {**init_inputs(), "Init Slurm": False})
+
+    message = client.outputs[biomero_constants.results.MESSAGE_OUTPUT]
+    assert "Metadata refresh (v0, dry run)" in message
+    assert "Analytics views" not in message
+    assert ("SlurmClient.from_config",) not in events
+    assert first_index(events, "enableKeepAlive") < first_index(events, "setOutput")
+
+
+FORCE_INPUT = "Rebuild Views Even With Unfinished Workflows"
+FINISHED = ("DONE", "FAILED")
+
+
+def message_of(client):
+    return client.outputs[biomero_constants.results.MESSAGE_OUTPUT]
+
+
+def test_init_rebuilds_the_views_when_every_workflow_finished(monkeypatch):
+    client, events, _ = run_init(monkeypatch, 0, init_inputs(),
+                                 workflow_statuses=FINISHED)
+
+    assert ("initialize_analytics_system", True) in events
+    assert "Analytics views rebuilt in" in message_of(client)
+    assert "unfinished" not in message_of(client)
+
+
+def test_init_skips_the_rebuild_while_workflows_are_unfinished(monkeypatch):
+    statuses = FINISHED + ("RUNNING", None)
+    client, events, namespace = run_init(monkeypatch, 0, init_inputs(),
+                                         workflow_statuses=statuses)
+
+    message = message_of(client)
+    unfinished_ids = namespace["EngineManager"].workflow_ids[2:]
+    assert ("initialize_analytics_system", False) in events
+    assert ("initialize_analytics_system", True) not in events
+    assert "Analytics views updated in" in message
+    assert "Analytics view rebuild skipped: 2 workflows are unfinished" in message
+    assert FORCE_INPUT in message
+    assert f"{unfinished_ids[0]} (workflow-2, RUNNING, user 3)" in message
+    assert f"{unfinished_ids[1]} (workflow-3, starting, user 3)" in message
+    # Adding workflows still works: the other Init steps ran.
+    assert "Image pull array ID: 12345" in message
+
+
+def test_init_lists_a_few_unfinished_workflows_and_counts_the_rest(monkeypatch):
+    client, _, _ = run_init(monkeypatch, 0, init_inputs(),
+                            workflow_statuses=("RUNNING",) * 12)
+
+    message = message_of(client)
+    assert message.count("(workflow-") == 10
+    assert "- and 2 more; see the activity log" in message
+
+
+def test_init_rebuilds_with_unfinished_workflows_when_forced(monkeypatch):
+    client, events, _ = run_init(monkeypatch, 0, {**init_inputs(), FORCE_INPUT: True},
+                                 workflow_statuses=("RUNNING",))
+
+    assert ("initialize_analytics_system", True) in events
+    assert "Rebuilt although 1 workflows were unfinished (forced)." in message_of(client)
+
+
+def test_init_logs_why_it_skips_the_rebuild(monkeypatch, caplog):
+    with caplog.at_level(logging.WARNING):
+        run_init(monkeypatch, 0, init_inputs(), workflow_statuses=("RUNNING",))
+
+    assert "Skipping the analytics view rebuild: 1 workflows are unfinished" in caplog.text
 
 
 def test_init_denies_a_non_admin_before_opening_slurm(monkeypatch):
