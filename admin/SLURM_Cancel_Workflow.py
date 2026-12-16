@@ -10,7 +10,8 @@ Records a cancel request on the workflow
 (``WorkflowTracker.request_workflow_cancel``).
 Whoever executes the workflow, the detached supervisor or the inline script,
 sees the request at its next step, cancels the Slurm jobs of the workflow and
-marks the workflow FAILED with the reason. Detached runs have no OMERO script
+ends the workflow. It shows as Cancelled, or, on BIOMERO versions without that
+status, as Failed with the reason. Detached runs have no OMERO script
 process of their own to cancel, which is why this script exists.
 """
 
@@ -75,7 +76,8 @@ def request_cancel(tracker: WorkflowTracker,
     logger.info(f"User {requester_id} requested cancel of workflow "
                 f"{workflow_id}: {reason}")
     return (f"Cancel requested for workflow {workflow_id}. It stops at its "
-            f"next step and shows as FAILED with this reason. (Batched "
+            f"next step and shows as Cancelled, or, on older BIOMERO "
+            f"versions, as Failed with this reason. (Batched "
             f"workflows that run inline, not detached, do not honour cancel.)")
 
 
@@ -96,8 +98,9 @@ def runScript() -> None:
         "Cancel BIOMERO Workflow",
         """Cancels a running BIOMERO workflow, including detached ones.
 
-        The workflow stops at its next step, its Slurm jobs are cancelled and
-        it is marked FAILED with the reason. Only the workflow's owner or an
+        The workflow stops at its next step and its Slurm jobs are cancelled.
+        It shows as Cancelled, or, on older BIOMERO versions, as Failed with
+        the reason. Only the workflow's owner or an
         OMERO administrator can cancel it.
         """,
         omscripts.String(constants.cancel_workflow.WORKFLOW_ID,
