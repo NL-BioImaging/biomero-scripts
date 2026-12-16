@@ -98,8 +98,7 @@ def enable_script_client_keepalive(
         seconds (int): Interval between keepalive pings.
     """
     client.enableKeepAlive(seconds)
-    logger.info(
-        "Enabled OMERO script-client keepalive every %s seconds", seconds)
+    logger.info(f"Enabled OMERO script-client keepalive every {seconds} seconds")
 
 
 # Batched runs are queued the same way single runs are: this script resolves
