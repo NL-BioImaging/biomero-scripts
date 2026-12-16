@@ -47,8 +47,13 @@ def test_failed_status_shows_reason_and_disabled_supervisor_warns():
 
 
 def test_maintenance_only_check_never_opens_slurm_and_requires_admin():
-    script_nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef)
-                    and n.name in ('runScript', 'format_metadata_maintenance_status')]
+    script_nodes = [n for n in tree.body if (
+        isinstance(n, ast.FunctionDef)
+        and n.name in ('runScript', 'format_metadata_maintenance_status',
+                       'enable_script_client_keepalive'))
+        or (isinstance(n, ast.Assign) and any(
+            getattr(target, 'id', None) == 'SCRIPT_CLIENT_KEEPALIVE_SECONDS'
+            for target in n.targets))]
     client, conn, slurm, tracker = Mock(), Mock(), Mock(), Mock()
     conn.getUser.return_value.isAdmin.return_value = True
     client.getInput.return_value = False
