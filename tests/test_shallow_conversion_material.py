@@ -107,6 +107,9 @@ def load_save_as_zarr(
             promotions.append((_args, _kwargs))
         ),
         "select_zarr_source_path": select_source,
+        # Every canonical record of these tests has its store; the missing-store
+        # path has its own tests in test_canonical_missing_store.py.
+        "find_unavailable_canonical_registration": lambda *_args: None,
         "upgrade_reused_canonical": lambda conn, obj, source, path: source,
         "SHALLOW_ZARR_RESTORE_AVAILABLE": restore_available,
         "SHALLOW_ZARR_RESTORE_IMPORT_ERROR": ImportError(

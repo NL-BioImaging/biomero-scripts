@@ -72,6 +72,9 @@ def _load_namespace(existing_zarr, calls):
         "get_shallow_reference": lambda _obj: None,
         "get_shallow_plate_reference": lambda _obj: None,
         "select_zarr_source_path": lambda *_args: existing_zarr,
+        # Every canonical record of these tests has its store; the missing-store
+        # path has its own tests in test_canonical_missing_store.py.
+        "find_unavailable_canonical_registration": lambda *_args: None,
         "upgrade_reused_canonical": lambda *_args: pytest.fail("not reused"),
         "read_zarr_semantic_guard": lambda *_args: guard,
         "validate_omero_image_semantics": lambda *_args: None,
