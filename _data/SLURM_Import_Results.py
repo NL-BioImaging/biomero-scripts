@@ -2256,12 +2256,12 @@ def extract_slurm_results_zip(
             f"{out_dir}. Job may have failed to write output.")
 
     shallow_remote_results(slurmClient, slurm_data_path, wf_id,
-                             omero_conn=omero_conn)
+                           omero_conn=omero_conn)
 
     # Archive-format extension point: shallowing is independent of ZIP.
     # Create and copy zip archive from SLURM
     filename = f"{slurm_job_id}_out"
-    logger.info(f"Creating and copying data archive from SLURM...")
+    logger.info("Creating and copying data archive from SLURM...")
     logger.info(f"Zipping data from {slurm_data_path} as {filename}")
 
     # Zip data on SLURM server
@@ -2444,7 +2444,7 @@ def extract_result_archive(
     2. Importer access: Images available for biomero-importer processing
 
     Structure: /storage/group/.analyzed/uuid/timestamp/
-    - .analyzed: Marker directory for analyzed/processed results  
+    - .analyzed: Marker directory for analyzed/processed results
     - uuid: Workflow UUID for organization
     - timestamp: Ensures uniqueness for multiple imports from same workflow
     - Contents: ALL result files including images, CSVs, metadata, logs, etc.
