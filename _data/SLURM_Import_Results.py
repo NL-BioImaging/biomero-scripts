@@ -51,7 +51,9 @@ File Support:
 CLEANUP BEHAVIOR:
 When cleanup is enabled, this script removes:
 - SLURM server: Original job results directory, temporary zip files, job logs
-- Local: Temporary files from zip operations (if any were created)
+- Local: Temporary files from zip operations (if any were created). The staged
+  results zip is removed from local temporary storage right after it is copied
+  into ``.analyzed``, whether or not cleanup is enabled.
 - Permanent storage: The bulk ``{job_id}_out.zip`` is deleted from the ``.analyzed``
   directory once import completes **unless** it was attached to OMERO (in which case
   OMERO may reference the file directly via an in-place symlink and it must remain).
@@ -2146,6 +2148,7 @@ def write_result_retrieval_marker(
 def extract_or_reuse_slurm_results(
     slurmClient: SlurmClient,
     slurm_job_id: str,
+    local_tmp_storage: Optional[str],
     group_name: str,
     wf_id: UUID,
     message: str,
@@ -2169,6 +2172,7 @@ def extract_or_reuse_slurm_results(
     return extract_slurm_results_zip(
         slurmClient,
         slurm_job_id,
+        local_tmp_storage,
         group_name,
         wf_id,
         message,
@@ -2179,6 +2183,7 @@ def extract_or_reuse_slurm_results(
 def extract_slurm_results_zip(
     slurmClient: SlurmClient,
     slurm_job_id: str,
+    local_tmp_storage: str,
     group_name: str,
     wf_id: UUID,
     message: str,
@@ -2188,11 +2193,13 @@ def extract_slurm_results_zip(
 
     Performs the expensive network operations (data location extraction, zipping on SLURM,
     downloading) exactly once to avoid duplication. The archive is downloaded
-    straight into the results folder, so it is written locally only once.
+    to local temporary storage first, so the SSH session does not depend on
+    the speed of group storage, then copied into the results folder.
 
     Args:
         slurmClient: BIOMERO SlurmClient instance.
         slurm_job_id: SLURM job ID.
+        local_tmp_storage: Local temporary folder that stages the download.
         group_name: Name of the OMERO group.
         wf_id: Workflow ID.
         message: Message to be returned in the tuple.
@@ -2288,9 +2295,15 @@ def extract_slurm_results_zip(
     log_retrieval_step_timing(
         "remote archive build", time.monotonic() - build_started_at)
 
+    staged_archive_path = download_result_archive(
+        slurmClient, slurm_data_path, filename, local_tmp_storage)
     permanent_storage_path = get_workflow_results_path(group_name, wf_id)
-    archive_path = download_result_archive(
-        slurmClient, slurm_data_path, filename, permanent_storage_path)
+    try:
+        archive_path = copy_result_archive(
+            staged_archive_path, permanent_storage_path)
+    finally:
+        # No retry reuses the staged archive: a failed copy downloads again.
+        remove_staged_result_archive(staged_archive_path)
     extract_result_archive(
         permanent_storage_path, archive_path, wf_id, slurm_job_id)
     message += f"\nALL results extracted in permanent storage: {permanent_storage_path}"
@@ -2301,20 +2314,19 @@ def download_result_archive(
     slurmClient: SlurmClient,
     slurm_data_path: str,
     filename: str,
-    results_path: str,
+    staging_path: str,
 ) -> str:
-    """Download and check the results zip straight into the results folder.
+    """Download and check the results zip into local temporary storage.
 
-    The download goes through a temporary file in ``results_path`` and appears
-    under its final name only when complete, so no staging copy is needed. An
-    archive that fails the download or the content check is removed again,
-    with ``results_path`` when that is then empty, so a retry cannot reuse it.
+    The download goes through a temporary file in ``staging_path`` and appears
+    under its final name only when complete. An archive that fails the
+    download or the content check is removed again.
 
     Args:
         slurmClient: BIOMERO SlurmClient instance.
         slurm_data_path: Folder on Slurm that holds the zip.
         filename: Name of the zip, without ``.zip`` extension.
-        results_path: Permanent results folder to download into.
+        staging_path: Local temporary folder to download into.
 
     Returns:
         Path of the downloaded zip.
@@ -2322,19 +2334,18 @@ def download_result_archive(
     Raises:
         RuntimeError: If the download fails or the archive holds no files.
     """
-    archive_path = os.path.join(results_path, f"{filename}.zip")
-    logger.info(f"Downloading result archive to permanent storage: {results_path}")
+    archive_path = os.path.join(staging_path, f"{filename}.zip")
+    logger.info(f"Downloading result archive to local storage: {staging_path}")
     try:
-        os.makedirs(results_path, exist_ok=True)
         download_started_at = time.monotonic()
         slurmClient.copy_zip_locally(
-            results_path, f"{slurm_data_path}/{filename}")
+            staging_path, f"{slurm_data_path}/{filename}")
         download_seconds = time.monotonic() - download_started_at
         validation_started_at = time.monotonic()
         file_count = validate_result_archive(archive_path)
         validation_seconds = time.monotonic() - validation_started_at
     except Exception as e:
-        discard_result_archive(archive_path, results_path)
+        remove_staged_result_archive(archive_path)
         raise RuntimeError(f"Copy zip failed: {e}") from e
     logger.info("Successfully copied and validated zip from SLURM server")
     # The file count is known only once the archive has been opened, so the
@@ -2411,23 +2422,50 @@ def log_retrieval_step_timing(
     logger.info(f"Result retrieval timing: {step} took {seconds:.1f} s{details}")
 
 
-def discard_result_archive(archive_path: str, results_path: str) -> None:
-    """Remove an unusable downloaded zip, and its results folder if now empty.
+def copy_result_archive(staged_archive_path: str, results_path: str) -> str:
+    """Copy the staged results zip into the permanent results folder.
 
     Args:
-        archive_path: Path of the downloaded zip.
-        results_path: Results folder the zip was downloaded into.
+        staged_archive_path: Path of the zip in local temporary storage.
+        results_path: Permanent results folder to copy into.
+
+    Returns:
+        Path of the zip in ``results_path``.
+
+    Raises:
+        RuntimeError: If the copy fails.
+    """
+    archive_path = os.path.join(
+        results_path, os.path.basename(staged_archive_path))
+    logger.info(f"Copying result archive to permanent storage: {results_path}")
+    try:
+        os.makedirs(results_path, exist_ok=True)
+        copy_started_at = time.monotonic()
+        shutil.copy2(staged_archive_path, archive_path)
+    except OSError as e:
+        raise RuntimeError(
+            f"Failed to copy results to PERMANENT storage: {e}") from e
+    log_retrieval_step_timing(
+        "copy",
+        time.monotonic() - copy_started_at,
+        os.path.getsize(archive_path),
+    )
+    return archive_path
+
+
+def remove_staged_result_archive(staged_archive_path: str) -> None:
+    """Remove a results zip from local temporary storage.
+
+    Args:
+        staged_archive_path: Path of the zip in local temporary storage.
     """
     try:
-        if os.path.isfile(archive_path):
-            os.remove(archive_path)
-            logger.info(f"Removed unusable result archive: {archive_path}")
-        if os.path.isdir(results_path) and not os.listdir(results_path):
-            os.rmdir(results_path)
-            logger.info(f"Removed empty results folder: {results_path}")
+        if os.path.isfile(staged_archive_path):
+            os.remove(staged_archive_path)
+            logger.info(f"Removed staged result archive: {staged_archive_path}")
     except OSError as e:
-        # Never hide the download failure that led here.
-        logger.warning(f"Could not discard unusable result archive: {e}")
+        # Never hide the result or the failure of the retrieval.
+        logger.warning(f"Could not remove staged result archive: {e}")
 
 
 def extract_result_archive(
@@ -5616,6 +5654,7 @@ def runScript() -> None:
                         "with durable result content", slurm_job_id)
             else:
                 logger.info("Copying logfile from SLURM...")
+            local_tmp_storage = None
             _logfile_max_retries = 5
             _logfile_retry_delay = 10  # seconds between retries
             _logfile_attempts = (
@@ -5624,7 +5663,7 @@ def runScript() -> None:
             for _logfile_attempt in _logfile_attempts:
                 try:
                     tup = slurmClient.get_logfile_from_slurm(slurm_job_id)
-                    _, log_file, _ = tup
+                    local_tmp_storage, log_file, _ = tup
                     logger.info(
                         f"Logfile copied successfully on attempt {_logfile_attempt}: {log_file}")
                     break
@@ -5654,7 +5693,7 @@ def runScript() -> None:
             canonical_input_manifest = None
             try:
                 slurm_data_path, permanent_storage_path, _, filename, message = extract_or_reuse_slurm_results(
-                    slurmClient, slurm_job_id, group_name,
+                    slurmClient, slurm_job_id, local_tmp_storage, group_name,
                     wf_id, message, permanent_storage_path, omero_conn=conn)
                 message += f"\nSuccessfully extracted SLURM results: {permanent_storage_path}"
                 logger.info(
