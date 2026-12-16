@@ -152,6 +152,29 @@ LAUNCHER_USE_ZARR_FORMAT = "use_zarr_format"
 LAUNCHER_OME_ZARR_VERSION = "ome_zarr_version"
 LAUNCHER_ROI_LABEL_PATTERN = "roi_label_pattern"
 VERSION = "2.9.0"
+# Ping interval of the OMERO session keepalive; stays well below OMERO's
+# default 10-minute session timeout.
+SCRIPT_CLIENT_KEEPALIVE_SECONDS = 60
+
+
+def enable_script_client_keepalive(
+    client: omero.client,
+    seconds: int = SCRIPT_CLIENT_KEEPALIVE_SECONDS,
+) -> None:
+    """Keep the OMERO script session alive during long steps.
+
+    OMERO pings the session from a background thread, so the session also
+    survives a single step that runs longer than the session timeout.
+    A run's first tracker save can catch the analytics views up after a
+    rebuild, which takes as long as the rebuild itself.
+
+    Args:
+        client (omero.client): The script client that owns the session.
+        seconds (int): Interval between keepalive pings.
+    """
+    client.enableKeepAlive(seconds)
+    logger.info(
+        "Enabled OMERO script-client keepalive every %s seconds", seconds)
 
 
 def ensure_tracking_uuid(value):
@@ -1159,6 +1182,7 @@ def runScript() -> None:
         # Reload instead of caching
         params.namespaces = [omero.constants.namespaces.NSDYNAMIC]
         client = omscripts.client(params)
+        enable_script_client_keepalive(client)
 
         # --------------------------------------------
         # :: Workflow execution ::

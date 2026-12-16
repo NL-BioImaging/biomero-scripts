@@ -47,11 +47,48 @@ import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import dataclass
 from functools import partial
 from queue import Queue, Empty
+from time import monotonic
+from typing import Optional
 
 logger = logging.getLogger(__name__)
 VERSION = "2.9.0"
+# Ping interval of the OMERO session keepalive; stays well below OMERO's
+# default 10-minute session timeout.
+SCRIPT_CLIENT_KEEPALIVE_SECONDS = 60
+
+
+def enable_script_client_keepalive(
+    client: omero.client,
+    seconds: int = SCRIPT_CLIENT_KEEPALIVE_SECONDS,
+) -> None:
+    """Keep the OMERO script session alive during long steps.
+
+    OMERO pings the session from a background thread, so the session also
+    survives a single step that runs longer than the session timeout, such as
+    rebuilding the analytics views on a long history.
+
+    Args:
+        client (omero.client): The script client that owns the session.
+        seconds (int): Interval between keepalive pings.
+    """
+    client.enableKeepAlive(seconds)
+    logger.info(
+        "Enabled OMERO script-client keepalive every %s seconds", seconds)
+
+
+@dataclass(frozen=True)
+class MetadataRefreshRequest:
+    """Validated metadata refresh inputs, read before Init's long steps."""
+    view_version: str
+    dry_run: bool
+    workers: int
+    backup_directory: Optional[str]
+    # Keyword arguments for refresh_all_metadata: backup_enabled and,
+    # when filtering, workflow_ids.
+    selection: dict
 
 
 def format_metadata_summary(report):
@@ -342,7 +379,7 @@ def metadata_refresh_worker(conn, tracker, session_id):
     try:
         if not gateway.connect(sUuid=session_id):
             raise RuntimeError('Metadata worker could not join the script session')
-        gateway.c.enableKeepAlive(60)
+        gateway.c.enableKeepAlive(SCRIPT_CLIENT_KEEPALIVE_SECONDS)
         env = dict(tracker.env)
         # Maintenance only reads existing events; workers must not create tables.
         env['CREATE_TABLE'] = env['WORKFLOWTRACKER_CREATE_TABLE'] = 'no'
@@ -483,9 +520,26 @@ def refresh_all_metadata(conn, tracker, *, view_version='v0', dry_run=True,
     return report
 
 
-def refresh_metadata_from_init(client, conn):
-    """Optional metadata-only maintenance; no Slurm connection is required."""
+def read_metadata_refresh_request(client: omero.client,
+                                  conn: BlitzGateway) -> Optional[MetadataRefreshRequest]:
+    """Read and validate the optional metadata refresh inputs.
+
+    Init reads these before its long steps: a script input read after them
+    can fail on a session that a long step let expire.
+
+    Args:
+        client (omero.client): The script client holding the inputs.
+        conn (BlitzGateway): Connection used for the administrator check.
+
+    Returns:
+        Optional[MetadataRefreshRequest]: The validated request, or None when
+        no metadata refresh was requested.
+
+    Raises:
+        ValueError: If the user is not an administrator or an input is invalid.
+    """
     if not unwrap(client.getInput('Refresh OMERO Metadata')):
+        logger.debug('Metadata refresh not requested')
         return None
     if not conn.isAdmin():
         raise ValueError('Metadata refresh requires an administrator')
@@ -516,21 +570,83 @@ def refresh_metadata_from_init(client, conn):
     selection['backup_enabled'] = backup_enabled
     if backup_enabled and backup and not Path(backup).is_absolute():
         raise ValueError('Metadata Backup Directory must be an absolute worker path')
-    client.enableKeepAlive(60)
+    return MetadataRefreshRequest(view_version=version, dry_run=dry_run, workers=workers,
+                                  backup_directory=backup, selection=selection)
+
+
+def refresh_metadata_from_init(client: omero.client, conn: BlitzGateway,
+                               request: Optional[MetadataRefreshRequest]) -> Optional[dict]:
+    """Run the optional metadata-only maintenance; no Slurm connection is required.
+
+    Args:
+        client (omero.client): The script client; parallel workers join its session.
+        conn (BlitzGateway): Administrator connection used for the refresh.
+        request (Optional[MetadataRefreshRequest]): The validated inputs from
+            read_metadata_refresh_request, or None to skip the refresh.
+
+    Returns:
+        Optional[dict]: The refresh report, a queued-request summary in
+        detached mode, or None when no refresh was requested.
+    """
+    if request is None:
+        return None
+    selection = dict(request.selection)
     with WorkflowTracker() as tracker:
-        if detached_mode_enabled() and not dry_run:
-            options = dict(selection, view_version=version, dry_run=False,
-                           backup_directory=backup, workers=workers)
+        if detached_mode_enabled() and not request.dry_run:
+            options = dict(selection, view_version=request.view_version, dry_run=False,
+                           backup_directory=request.backup_directory, workers=request.workers)
             request_id = queue_metadata_refresh(
                 tracker, conn.getUserId(), conn.getGroupFromContext().getId(), options)
             logger.info('Metadata refresh queued for the processor: request %s; version=%s, workers=%s, backups=%s',
-                        request_id, version, workers, backup_enabled)
-            return {'queued': True, 'request_id': str(request_id), 'view_version': version}
-        if workers > 1:
-            selection.update(workers=workers, worker_factory=partial(
+                        request_id, request.view_version, request.workers, selection['backup_enabled'])
+            return {'queued': True, 'request_id': str(request_id), 'view_version': request.view_version}
+        if request.workers > 1:
+            selection.update(workers=request.workers, worker_factory=partial(
                 metadata_refresh_worker, conn, tracker, client.getSessionId()))
-        return refresh_all_metadata(conn, tracker, view_version=version,
-                                    dry_run=dry_run, backup_directory=backup, **selection)
+        return refresh_all_metadata(conn, tracker, view_version=request.view_version,
+                                    dry_run=request.dry_run, backup_directory=request.backup_directory,
+                                    **selection)
+
+
+def format_duration(seconds: float) -> str:
+    """Format a duration as whole minutes and seconds, such as '34 min 2 s'.
+
+    Args:
+        seconds (float): The duration in seconds.
+
+    Returns:
+        str: The duration in minutes and seconds.
+    """
+    minutes, remaining_seconds = divmod(round(seconds), 60)
+    return f"{minutes} min {remaining_seconds} s"
+
+
+def update_analytics_views(slurm_client: SlurmClient, reset_view_tables: bool) -> str:
+    """Rebuild or catch up the analytics views and report how long it took.
+
+    A rebuild drops the view tables and replays the whole event history, which
+    can take longer than the OMERO session timeout on a long history.
+
+    Args:
+        slurm_client (SlurmClient): The connected Slurm client.
+        reset_view_tables (bool): Drop and rebuild the views instead of
+            continuing from their tracking position.
+
+    Returns:
+        str: One line for the script's Message with the duration.
+    """
+    if reset_view_tables:
+        action = 'rebuilt'
+        logger.info("Rebuilding the analytics views from the event history; "
+                    "this can take a long time on a long history")
+    else:
+        action = 'updated'
+        logger.info("Updating the analytics views from their tracking position")
+    started = monotonic()
+    slurm_client.initialize_analytics_system(reset_tables=reset_view_tables)
+    duration = format_duration(monotonic() - started)
+    logger.info(f"Analytics views {action} in {duration}")
+    return f"Analytics views {action} in {duration}."
 
 
 def get_metadata_workflow_choices():
@@ -643,6 +759,9 @@ def runScript():
             return
         
         logger.info("Admin access confirmed, proceeding with initialization")
+        # Before any long step: building the Slurm client or rebuilding the
+        # views can outlast the session timeout.
+        enable_script_client_keepalive(client)
         message = ""
         init_slurm = unwrap(client.getInput(init_slurm_name))
         reset_view_tables = unwrap(client.getInput(rebuild_analytics_name))
@@ -650,10 +769,9 @@ def runScript():
             reset_view_tables = True  # default: full reset
         rebuild_days_ago = unwrap(client.getInput(rebuild_days_ago_name))
         rebuild_from_date = unwrap(client.getInput(rebuild_from_date_name))
+        configfile = unwrap(client.getInput(extra_config_name)) or ''
+        metadata_request = read_metadata_refresh_request(client, conn)
         if init_slurm:
-            configfile = unwrap(client.getInput(extra_config_name))
-            if not configfile:
-                configfile = ''
             with SlurmClient.from_config(configfile=configfile) as slurmClient:
                 image_array_id = None
                 # Override analytics rebuild window if provided via UI
@@ -661,16 +779,13 @@ def runScript():
                     slurmClient.analytics_rebuild_days_ago = int(rebuild_days_ago)
                 elif rebuild_from_date:
                     slurmClient.analytics_rebuild_start_time = rebuild_from_date
-                conn.keepAlive()
-                # We are kind of duplicating code here, so we can keep the conn alive.
+                analytics_message = ''
                 if slurmClient.validate():
                     # 1. Create directories
                     slurmClient.setup_directories()
-                    conn.keepAlive()
 
                     # 2. Clone git
                     slurmClient.setup_job_scripts()
-                    conn.keepAlive()
 
                     # 3. Stage converters. Their images are submitted together
                     # with workflow images so one concurrency limit covers all
@@ -689,9 +804,8 @@ def runScript():
                         # The installed shallower names its own helper image,
                         # so the image on Slurm always matches this package.
                         # Init runs these steps itself, not core's
-                        # setup_slurm, so it can keep the OMERO session alive
-                        # (conn.keepAlive) between them; it therefore adds the
-                        # helper image to the image array itself.
+                        # setup_slurm, so it adds the helper image to the
+                        # image array itself.
                         shallower_image = resolve_helper_image()
                         if shallower_image:
                             converter_specs.append(
@@ -705,22 +819,20 @@ def runScript():
                             f"BIOMERO_SHALLOW_ZARR={shallow_zarr_enabled}, "
                             "remote_shallow_zarr="
                             f"{slurmClient.remote_shallow_zarr}")
-                    conn.keepAlive()
 
                     # 4. Submit one bounded workflow + converter image array.
                     image_array_id = slurmClient.setup_container_images(
                         extra_image_specs=converter_specs)
-                    conn.keepAlive()
-                    
-                    # 5. Reset db views
-                    slurmClient.initialize_analytics_system(reset_tables=reset_view_tables)
-                    conn.keepAlive()
+
+                    # 5. Rebuild or update the analytics views
+                    analytics_message = '\n' + update_analytics_views(
+                        slurmClient, reset_view_tables)
                 image_status = slurmClient.get_image_pull_status()
                 message = (
                     "Slurm directories and scripts are set up.\n" +
                     format_image_submission(image_array_id, image_status) +
                     "\nUse 'SLURM check setup' for per-image failures and "
-                    "updated state."
+                    "updated state." + analytics_message
                 )
                 models, _ = slurmClient.get_all_image_versions_and_data_files()
                 filtered_models = {
@@ -728,7 +840,7 @@ def runScript():
                 logger.info('Validated workflow versions currently available: %s', filtered_models)
                 message += f'\nWorkflows with available versions: {len(filtered_models)}.'
 
-        metadata_report = refresh_metadata_from_init(client, conn)
+        metadata_report = refresh_metadata_from_init(client, conn, metadata_request)
         if metadata_report is not None:
             message += '\n' + format_metadata_summary(metadata_report)
         logger.info('%s', message)
@@ -752,7 +864,7 @@ if __name__ == '__main__':
     # OMERO captures stdout as the activity log behind the i button.
     # The separate Message output contains the concise activity result.
     stream_handler = logging.StreamHandler(sys.stdout)
-    stream_handler.setLevel(logging.DEBUG)
+    stream_handler.setLevel(logging.INFO)
     # Create DEBUG logging to rotating logfile at var/log
     logging.basicConfig(level=logging.DEBUG,
                         format=LOGFORMAT,

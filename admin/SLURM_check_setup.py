@@ -63,6 +63,27 @@ import pkg_resources
 VERSION = "2.9.0"
 
 logger = logging.getLogger(__name__)
+# Ping interval of the OMERO session keepalive; stays well below OMERO's
+# default 10-minute session timeout.
+SCRIPT_CLIENT_KEEPALIVE_SECONDS = 60
+
+
+def enable_script_client_keepalive(
+    client: omero.client,
+    seconds: int = SCRIPT_CLIENT_KEEPALIVE_SECONDS,
+) -> None:
+    """Keep the OMERO script session alive during long steps.
+
+    OMERO pings the session from a background thread, so the session also
+    survives a single step that runs longer than the session timeout.
+
+    Args:
+        client (omero.client): The script client that owns the session.
+        seconds (int): Interval between keepalive pings.
+    """
+    client.enableKeepAlive(seconds)
+    logger.info(
+        "Enabled OMERO script-client keepalive every %s seconds", seconds)
 
 
 def format_image_pull_status(status):
@@ -172,7 +193,7 @@ def runScript():
             return
         
         logger.info("Admin access confirmed, proceeding with setup check")
-        client.enableKeepAlive(60)
+        enable_script_client_keepalive(client)
         try:
             with WorkflowTracker() as tracker:
                 message = format_metadata_maintenance_status(metadata_refresh_statuses(tracker))
