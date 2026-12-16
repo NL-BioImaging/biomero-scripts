@@ -220,6 +220,28 @@ def test_failed_copy_removes_the_staged_archive(retrieval, monkeypatch):
     assert not (retrieval.results / MARKER).exists()
 
 
+def test_failed_removal_of_the_staged_archive_does_not_fail_retrieval(
+        retrieval, caplog, monkeypatch):
+    staged = str(retrieval.staging / "123_out.zip")
+    remove = os.remove
+
+    def remove_except_staged(path, *args, **kwargs):
+        if str(path) == staged:
+            raise PermissionError("read-only")
+        return remove(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "remove", remove_except_staged)
+    caplog.set_level(logging.INFO)
+
+    _, storage, _, _, _ = retrieval.run(FakeSlurm(make_archive(RESULT_FILES)))
+
+    assert storage == str(retrieval.results)
+    assert (retrieval.results / MARKER).exists()
+    assert (logging.WARNING,
+            "Could not remove staged result archive: read-only") in [
+        (record.levelno, record.getMessage()) for record in caplog.records]
+
+
 def test_failed_extraction_writes_no_retrieval_marker(retrieval, monkeypatch):
     monkeypatch.setattr(zipfile.ZipFile, "extractall",
                         Mock(side_effect=OSError("disk full")))
@@ -250,7 +272,8 @@ def test_each_retrieval_step_logs_its_timing(retrieval, caplog, monkeypatch):
     retrieval.namespace["time"] = SimpleNamespace(
         monotonic=lambda: clock.now,
         sleep=Mock(side_effect=AssertionError("no poll wait expected")))
-    archive_bytes = make_archive(RESULT_FILES)
+    # A directory entry must not count as a file or add bytes.
+    archive_bytes = make_archive({"cells.ome.zarr/": b"", **RESULT_FILES})
     extracted_bytes = sum(len(payload) for payload in RESULT_FILES.values())
     file_count = len(RESULT_FILES)
     slurm = FakeSlurm(archive_bytes)
