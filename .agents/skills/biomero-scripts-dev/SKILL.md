@@ -148,6 +148,8 @@ their versions to OMERO independently and must all be updated.
 
 ## Make changes safely
 
+New, renamed or reordered script parameters get a browser check of the script form by the release tester (NL-BIOMERO omero-biomero-expert, release step 6); `grouping` doesn't always render in OMERO.web as expected.
+
 1. Inspect `git status` and preserve unrelated worktree changes.
 2. Trace calls from the public workflow script into helper scripts and the
    corresponding `biomero` APIs before changing signatures or outputs.
