@@ -18,7 +18,9 @@ import io
 import json
 import logging
 import os
+import re
 import shutil
+import time
 import uuid
 import zipfile
 from pathlib import Path
@@ -46,6 +48,7 @@ FUNCTIONS = (
     "discard_result_archive",
     "extract_result_archive",
     "write_result_retrieval_marker",
+    "log_retrieval_step_timing",
 )
 # The function an older source used instead; loaded when present so the
 # forced red run fails on behaviour, not on a missing name.
@@ -65,6 +68,7 @@ def load_functions(results_path):
     namespace = dict(
         SlurmClient=object, UUID=UUID, Tuple=Tuple, os=os, zipfile=zipfile,
         json=json, uuid=uuid, datetime=datetime.datetime, shutil=shutil,
+        time=time,
         logger=logging.getLogger(__name__), shallow_remote_results=Mock(),
         RESULTS_RETRIEVED_MARKER=MARKER,
         get_workflow_results_path=Mock(return_value=str(results_path)),
@@ -235,3 +239,35 @@ def test_failed_extraction_writes_no_retrieval_marker(retrieval, monkeypatch):
         retrieval.run(FakeSlurm(archive_bytes))
 
     assert not (retrieval.results / MARKER).exists()
+
+
+@pytest.mark.skipif(
+    "def log_retrieval_step_timing(" not in SOURCE
+    and os.getenv("BIOMERO_TEST_RETRIEVAL_TIMING") != "1",
+    reason="selected source does not log result retrieval timings",
+)
+def test_each_retrieval_step_logs_its_timing(retrieval, caplog):
+    """biomero-scripts#129 measured archive copy and extraction as one block.
+
+    Each step logs its own duration, with the bytes and files it handled
+    where the worker knows them, so a large run shows where the time goes.
+    """
+    archive_bytes = make_archive(RESULT_FILES)
+    extracted_bytes = sum(len(payload) for payload in RESULT_FILES.values())
+    caplog.set_level(logging.INFO)
+
+    retrieval.run(FakeSlurm(archive_bytes))
+
+    timings = [(record.levelno, record.getMessage()) for record in caplog.records
+               if record.getMessage().startswith("Result retrieval timing: ")]
+    seconds = r"took \d+\.\d s"
+    expected = [
+        rf"remote archive build {seconds}",
+        rf"download {seconds} \({len(archive_bytes)} bytes, 3 files\)",
+        rf"validation {seconds} \({len(archive_bytes)} bytes, 3 files\)",
+        rf"extraction {seconds} \({extracted_bytes} bytes, 3 files\)",
+    ]
+    assert [level for level, _ in timings] == [logging.INFO] * len(expected)
+    assert len(timings) == len(expected)
+    for (_, message), pattern in zip(timings, expected):
+        assert re.fullmatch(f"Result retrieval timing: {pattern}", message), message
