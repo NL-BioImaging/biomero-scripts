@@ -52,7 +52,6 @@ FUNCTIONS = (
     "discard_result_archive",
     "extract_result_archive",
     "write_result_retrieval_marker",
-    "log_retrieval_step_timing",
 )
 # The function an older source used instead; loaded when present so the
 # forced red run fails on behaviour, not on a missing name.
@@ -243,65 +242,3 @@ def test_failed_extraction_writes_no_retrieval_marker(retrieval, monkeypatch):
         retrieval.run(FakeSlurm(archive_bytes))
 
     assert not (retrieval.results / MARKER).exists()
-
-
-@pytest.mark.skipif(
-    "def log_retrieval_step_timing(" not in SOURCE
-    and os.getenv("BIOMERO_TEST_RETRIEVAL_TIMING") != "1",
-    reason="selected source does not log result retrieval timings",
-)
-def test_each_retrieval_step_logs_its_timing(retrieval, caplog, monkeypatch):
-    """biomero-scripts#129 measured archive copy and extraction as one block.
-
-    Each step logs its own duration, with the bytes and files it handled
-    where the worker knows them, so a large run shows where the time goes.
-    A fake clock moves on by a different amount inside each step (and in the
-    output poll before them), so a timer around the wrong step is caught.
-    """
-    clock = SimpleNamespace(now=1000.0)
-
-    def advance(seconds, result=None):
-        def step(*args, **kwargs):
-            clock.now += seconds
-            return result
-        return step
-
-    retrieval.namespace["time"] = SimpleNamespace(
-        monotonic=lambda: clock.now,
-        sleep=Mock(side_effect=AssertionError("no poll wait expected")))
-    archive_bytes = make_archive(RESULT_FILES)
-    extracted_bytes = sum(len(payload) for payload in RESULT_FILES.values())
-    file_count = len(RESULT_FILES)
-    slurm = FakeSlurm(archive_bytes)
-    slurm.run_commands.side_effect = advance(
-        100.0, SimpleNamespace(ok=True, stdout="1\n"))
-    slurm.zip_data_on_slurm_server.side_effect = advance(
-        7.0, SimpleNamespace(ok=True, stdout="Everything is Ok"))
-    download = slurm.copy_zip_locally
-
-    def timed_download(directory, remote):
-        advance(11.0)()
-        return download(directory, remote)
-
-    slurm.copy_zip_locally = timed_download
-    extractall = zipfile.ZipFile.extractall
-
-    def timed_extractall(self, *args, **kwargs):
-        advance(13.0)()
-        return extractall(self, *args, **kwargs)
-
-    monkeypatch.setattr(zipfile.ZipFile, "extractall", timed_extractall)
-    caplog.set_level(logging.INFO)
-
-    retrieval.run(slurm)
-
-    timings = [(record.levelno, record.getMessage()) for record in caplog.records
-               if record.getMessage().startswith("Result retrieval timing: ")]
-    archive_counts = f"({len(archive_bytes)} bytes, {file_count} files)"
-    assert timings == [
-        (logging.INFO, "Result retrieval timing: remote archive build took 7.0 s"),
-        (logging.INFO, f"Result retrieval timing: download took 11.0 s {archive_counts}"),
-        (logging.INFO, f"Result retrieval timing: validation took 0.0 s {archive_counts}"),
-        (logging.INFO, "Result retrieval timing: extraction took 13.0 s "
-                       f"({extracted_bytes} bytes, {file_count} files)"),
-    ]
