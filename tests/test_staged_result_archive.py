@@ -5,8 +5,9 @@ the cluster does not depend on the speed of group storage. The archive is
 then copied into ``.analyzed/<workflow>/<timestamp>/`` and extracted there.
 Earlier sources never removed the staged archive; these tests pin that it
 is removed once the copy is done, that the results folder holds the same
-content as before, and that each retrieval step logs its duration
-(step 1 of the plan on BIOMERO.shallower#23).
+content as before, and that each retrieval step logs its start and end, so
+the log timestamps show where the time goes (step 1 of the plan on
+BIOMERO.shallower#23).
 
 They activate when the source has the separate copy step; set
 ``BIOMERO_TEST_STAGED_RESULT_ARCHIVE=1`` to force their red run against an
@@ -46,7 +47,6 @@ FUNCTIONS = (
     "remove_staged_result_archive",
     "extract_result_archive",
     "write_result_retrieval_marker",
-    "log_retrieval_step_timing",
     # The function older sources used instead; loaded when present so the
     # forced red run fails on behaviour, not on a missing name.
     "move_results_to_permanent_storage",
@@ -253,67 +253,63 @@ def test_failed_extraction_writes_no_retrieval_marker(retrieval, monkeypatch):
     assert list(retrieval.staging.iterdir()) == []
 
 
-def test_each_retrieval_step_logs_its_timing(retrieval, caplog, monkeypatch):
+def test_each_retrieval_step_logs_its_start_and_end(
+        retrieval, caplog, monkeypatch):
     """biomero-scripts#129 measured archive copy and extraction as one block.
 
-    Each step logs its own duration, with the bytes and files it handled
-    where the worker knows them. A fake clock moves on by a different amount
-    inside each step (and in the output poll before them), so a timer around
-    the wrong step is caught.
+    The log timestamps give each step's duration once every step logs its
+    start and its end, with the bytes or files it handled. The fakes log
+    when the download, copy and extraction really finish, so an end line
+    logged before its step is done is caught.
     """
-    clock = SimpleNamespace(now=1000.0)
+    fake_log = logging.getLogger("fake-steps")
 
-    def advance(seconds, result=None):
-        def step(*args, **kwargs):
-            clock.now += seconds
+    def logs_when_done(action, name):
+        def run(*args, **kwargs):
+            result = action(*args, **kwargs)
+            fake_log.info(name)
             return result
-        return step
+        return run
 
-    retrieval.namespace["time"] = SimpleNamespace(
-        monotonic=lambda: clock.now,
-        sleep=Mock(side_effect=AssertionError("no poll wait expected")))
+    monkeypatch.setattr(shutil, "copy2", logs_when_done(shutil.copy2, "copy done"))
+    monkeypatch.setattr(zipfile.ZipFile, "extractall", logs_when_done(
+        zipfile.ZipFile.extractall, "extraction done"))
     # A directory entry must not count as a file or add bytes.
     archive_bytes = make_archive({"cells.ome.zarr/": b"", **RESULT_FILES})
     extracted_bytes = sum(len(payload) for payload in RESULT_FILES.values())
-    file_count = len(RESULT_FILES)
+    staged = retrieval.staging / "123_out.zip"
+    copied = retrieval.results / "123_out.zip"
+    caplog.set_level(logging.DEBUG)
+
     slurm = FakeSlurm(archive_bytes)
-    slurm.run_commands.side_effect = advance(
-        100.0, SimpleNamespace(ok=True, stdout="1\n"))
-    slurm.zip_data_on_slurm_server.side_effect = advance(
-        7.0, SimpleNamespace(ok=True, stdout="Everything is Ok"))
-    download = slurm.copy_zip_locally
-
-    def timed_download(directory, remote):
-        advance(11.0)()
-        return download(directory, remote)
-
-    slurm.copy_zip_locally = timed_download
-    copy2 = shutil.copy2
-
-    def timed_copy(*args, **kwargs):
-        advance(5.0)()
-        return copy2(*args, **kwargs)
-
-    monkeypatch.setattr(shutil, "copy2", timed_copy)
-    extractall = zipfile.ZipFile.extractall
-
-    def timed_extractall(self, *args, **kwargs):
-        advance(13.0)()
-        return extractall(self, *args, **kwargs)
-
-    monkeypatch.setattr(zipfile.ZipFile, "extractall", timed_extractall)
-    caplog.set_level(logging.INFO)
+    slurm.copy_zip_locally = logs_when_done(slurm.copy_zip_locally, "download done")
 
     retrieval.run(slurm)
 
-    timings = [(record.levelno, record.getMessage()) for record in caplog.records
-               if record.getMessage().startswith("Result retrieval timing: ")]
-    archive_counts = f"({len(archive_bytes)} bytes, {file_count} files)"
-    assert timings == [
-        (logging.INFO, "Result retrieval timing: remote archive build took 7.0 s"),
-        (logging.INFO, f"Result retrieval timing: download took 11.0 s {archive_counts}"),
-        (logging.INFO, f"Result retrieval timing: validation took 0.0 s {archive_counts}"),
-        (logging.INFO, f"Result retrieval timing: copy took 5.0 s ({len(archive_bytes)} bytes)"),
-        (logging.INFO, "Result retrieval timing: extraction took 13.0 s "
-                       f"({extracted_bytes} bytes, {file_count} files)"),
+    steps = [
+        (logging.INFO, "Zipping data from /scratch/job as 123_out"),
+        (logging.INFO, "Successfully zipped data on SLURM server"),
+        (logging.INFO,
+         f"Downloading result archive to local storage: {retrieval.staging}"),
+        (logging.INFO, "download done"),
+        (logging.INFO, f"Download of result archive finished: {staged}"),
+        (logging.DEBUG, f"Validating result archive: {staged}"),
+        (logging.INFO, f"Zip validation successful: {len(RESULT_FILES)} files "
+                       f"found, {len(archive_bytes)} bytes"),
+        (logging.INFO,
+         f"Copying result archive to permanent storage: {retrieval.results}"),
+        (logging.INFO, "copy done"),
+        (logging.INFO, f"Copied result archive to permanent storage: {copied}, "
+                       f"{len(archive_bytes)} bytes"),
+        (logging.INFO, "Extracting ALL workflow results in PERMANENT storage: "
+                       f"{retrieval.results}"),
+        (logging.INFO, "extraction done"),
+        (logging.INFO, "ALL workflow results extracted in PERMANENT storage: "
+                       f"{retrieval.results}, {len(RESULT_FILES)} files, "
+                       f"{extracted_bytes} bytes"),
     ]
+    logged = [(record.levelno, record.getMessage()) for record in caplog.records]
+    positions = [logged.index(step) if step in logged else None for step in steps]
+    assert None not in positions, [
+        step for step, at in zip(steps, positions) if at is None]
+    assert positions == sorted(positions)
