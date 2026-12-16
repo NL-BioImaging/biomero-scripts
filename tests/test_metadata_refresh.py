@@ -1,4 +1,6 @@
+from dataclasses import dataclass
 from types import SimpleNamespace
+from typing import Optional
 from unittest.mock import Mock, patch
 
 import pytest
@@ -29,10 +31,12 @@ if not any(isinstance(n, ast.FunctionDef) and n.name == 'refresh_workflow_metada
                 allow_module_level=True)
 names = {"metadata_pairs", "_read_values", "refresh_workflow_metadata", "runScript"}
 names.update({'discover_metadata_targets', 'refresh_all_metadata'})
-names.add('refresh_metadata_from_init')
+names.update({'refresh_metadata_from_init', 'read_metadata_refresh_request'})
 names.update(n.name for n in tree.body if isinstance(n, ast.FunctionDef)
              and n.name.startswith('metadata_refresh_'))
-nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
+# Init reads the refresh inputs into a request before its long steps.
+names.add('MetadataRefreshRequest')
+nodes = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in names]
 assert len(nodes) >= 3, "Refresh adapter must live in the scripts layer"
 
 def MetadataAnnotation(namespace, values):
@@ -52,12 +56,25 @@ adapter.__dict__.update(constants=biomero_constants, json=json, Path=Path, Metad
                         Queue=Queue, Empty=Empty, partial=partial,
                         AggregateNotFoundError=AggregateNotFoundError,
                         detached_mode_enabled=lambda: False,
-                        NAMESPACE="biomero/workflow", plan_metadata_refresh=Mock())
+                        NAMESPACE="biomero/workflow", plan_metadata_refresh=Mock(),
+                        dataclass=dataclass, Optional=Optional,
+                        SCRIPT_CLIENT_KEEPALIVE_SECONDS=60)
 sys.modules[adapter.__name__] = adapter
 exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"),
      adapter.__dict__)
 metadata_pairs = adapter.metadata_pairs
 refresh_workflow_metadata = adapter.refresh_workflow_metadata
+# Init reads the refresh inputs before its long steps and enables the session
+# keepalive in runScript, not inside the refresh.
+INPUTS_READ_BEFORE_REFRESH = hasattr(adapter, 'read_metadata_refresh_request')
+
+
+def refresh_from_init_inputs(client, conn):
+    """Read Init's refresh inputs and run the refresh, as runScript does."""
+    if not INPUTS_READ_BEFORE_REFRESH:
+        return adapter.refresh_metadata_from_init(client, conn)
+    request = adapter.read_metadata_refresh_request(client, conn)
+    return adapter.refresh_metadata_from_init(client, conn, request)
 
 
 @pytest.mark.skipif('queue_metadata_refresh' not in source.read_text(encoding='utf-8')
@@ -81,7 +98,7 @@ def test_init_detaches_apply_only_and_records_plain_options(detached, dry_run):
                     WorkflowTracker=Mock(return_value=context),
                     detached_mode_enabled=lambda: detached,
                     queue_metadata_refresh=queue, refresh_all_metadata=refresh):
-        result = adapter.refresh_metadata_from_init(client, conn)
+        result = refresh_from_init_inputs(client, conn)
     if detached and not dry_run:
         refresh.assert_not_called()
         assert queue.call_args.args[:3] == (tracker, 7, 2)
@@ -112,13 +129,16 @@ def test_init_refresh_is_optional_and_defaults_to_preview(enabled, dry_run):
     refresh = Mock(return_value={'counts': {}})
     with patch.dict(adapter.__dict__, unwrap=lambda value: value,
                     WorkflowTracker=factory, refresh_all_metadata=refresh):
-        result = adapter.refresh_metadata_from_init(client, conn)
+        result = refresh_from_init_inputs(client, conn)
     if enabled:
         assert refresh.call_args.args == (conn, tracker)
         assert refresh.call_args.kwargs['view_version'] == 'v0'
         assert refresh.call_args.kwargs['dry_run'] is (True if dry_run is None else dry_run)
         assert refresh.call_args.kwargs['backup_directory'] == '/private/new'
-        client.enableKeepAlive.assert_called_once_with(60)
+        if INPUTS_READ_BEFORE_REFRESH:
+            client.enableKeepAlive.assert_not_called()
+        else:
+            client.enableKeepAlive.assert_called_once_with(60)
     else:
         assert result is None
         factory.assert_not_called()
@@ -132,7 +152,7 @@ def test_init_refresh_denies_nonadmin_before_opening_tracker():
     conn.isAdmin.return_value = False
     with patch.dict(adapter.__dict__, unwrap=lambda value: value, WorkflowTracker=factory):
         with pytest.raises(ValueError, match='administrator'):
-            adapter.refresh_metadata_from_init(client, conn)
+            refresh_from_init_inputs(client, conn)
     factory.assert_not_called()
 
 
@@ -196,7 +216,7 @@ def test_init_forwards_all_selected_workflow_uuids():
     refresh = Mock()
     with patch.dict(adapter.__dict__, unwrap=lambda value: value,
                     WorkflowTracker=Mock(return_value=context), refresh_all_metadata=refresh):
-        adapter.refresh_metadata_from_init(client, Mock())
+        refresh_from_init_inputs(client, Mock())
     assert refresh.call_args.kwargs['workflow_ids'] == chosen
     assert refresh.call_args.kwargs['dry_run'] is True
 
@@ -214,7 +234,7 @@ def test_unchecked_uuid_filter_ignores_prefilled_selection(enabled):
     refresh = Mock()
     with patch.dict(adapter.__dict__, unwrap=lambda value: value,
                     WorkflowTracker=Mock(return_value=context), refresh_all_metadata=refresh):
-        adapter.refresh_metadata_from_init(client, Mock())
+        refresh_from_init_inputs(client, Mock())
     assert 'workflow_ids' not in refresh.call_args.kwargs
 
 
@@ -228,7 +248,7 @@ def test_checked_uuid_filter_refuses_empty_selection_before_tracker():
     factory = Mock()
     with patch.dict(adapter.__dict__, unwrap=lambda value: value, WorkflowTracker=factory):
         with pytest.raises(ValueError, match='Select at least one workflow UUID'):
-            adapter.refresh_metadata_from_init(client, Mock())
+            refresh_from_init_inputs(client, Mock())
     factory.assert_not_called()
 
 
@@ -552,7 +572,7 @@ def test_init_backup_default_and_explicit_opt_out(save_backups):
     refresh = Mock()
     with patch.dict(adapter.__dict__, unwrap=lambda value: value,
                     WorkflowTracker=Mock(return_value=context), refresh_all_metadata=refresh):
-        adapter.refresh_metadata_from_init(client, Mock())
+        refresh_from_init_inputs(client, Mock())
     assert refresh.call_args.kwargs['backup_directory'] is None
     optimized = 'detailed' in adapter.refresh_all_metadata.__code__.co_varnames
     expected = save_backups is True if optimized else save_backups is not False
