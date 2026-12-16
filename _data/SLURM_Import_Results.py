@@ -2249,7 +2249,6 @@ def extract_slurm_results_zip(
         logger.warning(
             f"Output directory empty on SLURM (attempt {attempt}/{poll_max_attempts}): "
             f"{out_dir} — waiting {poll_interval}s for filesystem flush...")
-        import time
         time.sleep(poll_interval)
     else:
         raise RuntimeError(
@@ -2266,6 +2265,7 @@ def extract_slurm_results_zip(
     logger.info(f"Zipping data from {slurm_data_path} as {filename}")
 
     # Zip data on SLURM server
+    build_started_at = time.monotonic()
     zip_result = slurmClient.zip_data_on_slurm_server(
         slurm_data_path, filename)
     if not zip_result.ok:
@@ -2285,6 +2285,8 @@ def extract_slurm_results_zip(
         raise RuntimeError(error_msg)
 
     logger.info("Successfully zipped data on SLURM server")
+    log_retrieval_step_timing(
+        "remote archive build", time.monotonic() - build_started_at)
 
     permanent_storage_path = get_workflow_results_path(group_name, wf_id)
     archive_path = download_result_archive(
@@ -2324,17 +2326,28 @@ def download_result_archive(
     logger.info(f"Downloading result archive to permanent storage: {results_path}")
     try:
         os.makedirs(results_path, exist_ok=True)
+        download_started_at = time.monotonic()
         slurmClient.copy_zip_locally(
             results_path, f"{slurm_data_path}/{filename}")
-        validate_result_archive(archive_path)
+        download_seconds = time.monotonic() - download_started_at
+        validation_started_at = time.monotonic()
+        file_count = validate_result_archive(archive_path)
+        validation_seconds = time.monotonic() - validation_started_at
     except Exception as e:
         discard_result_archive(archive_path, results_path)
         raise RuntimeError(f"Copy zip failed: {e}") from e
     logger.info("Successfully copied and validated zip from SLURM server")
+    # The file count is known only once the archive has been opened, so the
+    # download line is logged after the validation.
+    archive_bytes = os.path.getsize(archive_path)
+    log_retrieval_step_timing(
+        "download", download_seconds, archive_bytes, file_count)
+    log_retrieval_step_timing(
+        "validation", validation_seconds, archive_bytes, file_count)
     return archive_path
 
 
-def validate_result_archive(archive_path: str) -> None:
+def validate_result_archive(archive_path: str) -> int:
     """Check that a downloaded results zip is readable and holds files.
 
     Small or highly compressible results can form a valid sub-KB ZIP, so the
@@ -2342,6 +2355,9 @@ def validate_result_archive(archive_path: str) -> None:
 
     Args:
         archive_path: Path of the downloaded zip.
+
+    Returns:
+        Number of files in the zip, not counting directory entries.
 
     Raises:
         RuntimeError: If the zip is missing, unreadable or holds no files.
@@ -2366,6 +2382,33 @@ def validate_result_archive(archive_path: str) -> None:
             "files. Check if the original image export completed successfully.")
     logger.info(
         f"Zip validation successful: {len(meaningful_files)} files found")
+    return len(meaningful_files)
+
+
+def log_retrieval_step_timing(
+    step: str,
+    seconds: float,
+    byte_count: Optional[int] = None,
+    file_count: Optional[int] = None,
+) -> None:
+    """Log at INFO how long one step of the result retrieval took.
+
+    biomero-scripts#129 measured the archive copy and the extraction as one
+    block; one line per step shows where the time of a large run goes.
+
+    Args:
+        step: Name of the step, such as ``download``.
+        seconds: Duration of the step.
+        byte_count: Bytes the step handled, if known.
+        file_count: Files the step handled, if known.
+    """
+    counts = []
+    if byte_count is not None:
+        counts.append(f"{byte_count} bytes")
+    if file_count is not None:
+        counts.append(f"{file_count} files")
+    details = f" ({', '.join(counts)})" if counts else ""
+    logger.info(f"Result retrieval timing: {step} took {seconds:.1f} s{details}")
 
 
 def discard_result_archive(archive_path: str, results_path: str) -> None:
@@ -2422,8 +2465,17 @@ def extract_result_archive(
     logger.info(
         f"Extracting ALL workflow results in PERMANENT storage: {target_path}")
     try:
+        extraction_started_at = time.monotonic()
         with zipfile.ZipFile(archive_path, "r") as zip_file:
             zip_file.extractall(target_path)
+            extracted_files = [
+                member for member in zip_file.infolist() if not member.is_dir()]
+        log_retrieval_step_timing(
+            "extraction",
+            time.monotonic() - extraction_started_at,
+            sum(member.file_size for member in extracted_files),
+            len(extracted_files),
+        )
 
         logger.info(
             f"ALL workflow results extracted in PERMANENT storage: {target_path}")
