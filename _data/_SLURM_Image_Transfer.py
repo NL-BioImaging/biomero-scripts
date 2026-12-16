@@ -84,7 +84,7 @@ from biomero_schema.zarr import (
     ZarrLabelComponent,
 )
 import sys
-from typing import Any, Callable, Dict, Optional, Union
+from typing import Any, Callable, Dict, NamedTuple, Optional, Union
 
 logger = logging.getLogger(__name__)
 
@@ -1203,6 +1203,88 @@ def derive_canonical_source_directory(obj, storage_root):
     return Path(".")
 
 
+class UnavailableCanonical(NamedTuple):
+    """A canonical registration whose store is not on disk.
+
+    Attributes:
+        registration (Any): The object's canonical MapAnnotation.
+        replaceable (bool): True when its storage root is mounted, so the
+            store itself is gone and a new promotion may replace the record.
+            False when the root is not available on this worker.
+    """
+
+    registration: Any
+    replaceable: bool
+
+
+def find_unavailable_canonical_registration(obj, object_type, storage_roots):
+    """Find the object's canonical registration whose store is gone.
+
+    A store can disappear through a prune, a database restore from before a
+    prune, or by hand. Its record must then not be reused or enter the input
+    snapshot: results would reference pixels that do not exist.
+
+    Args:
+        obj (Any): OMERO Image or Plate wrapper.
+        object_type (str): "Image" or "Plate".
+        storage_roots (Dict[str, Path]): Managed storage roots by storage ID.
+
+    Returns:
+        Optional[UnavailableCanonical]: The registration and whether a new
+        promotion may replace it, or None when the object has no single
+        registration of its own or its store exists.
+    """
+    namespace = (
+        CANONICAL_PLATE_SOURCE_NAMESPACE if object_type == "Plate"
+        else CANONICAL_SOURCE_NAMESPACE
+    )
+    registrations = _canonical_registration_annotations(obj, namespace)
+    if len(registrations) != 1:
+        logger.debug(
+            "%s %s has %s canonical registrations; no store check",
+            object_type, obj.getId(), len(registrations),
+        )
+        return None
+    values = _annotation_values(registrations[0])
+    owned_by_object = (
+        values.get("sourceObjectId") == str(obj.getId())
+        and values.get("sourceObjectType", "Plate") == object_type
+    )
+    storage_id = values.get("storageRoot")
+    relative_path = values.get("relativePath")
+    if not owned_by_object or not storage_id or not relative_path:
+        logger.debug(
+            "Canonical registration on %s %s is not a valid record of its "
+            "own; no store check", object_type, obj.getId(),
+        )
+        return None
+    root = storage_roots.get(storage_id)
+    if root is None or not Path(root).is_dir():
+        logger.warning(
+            "Canonical record of %s %s names storage root %s, which is not "
+            "available on this worker; not using it, so results of this run "
+            "stay full", object_type, obj.getId(), storage_id,
+        )
+        return UnavailableCanonical(registrations[0], replaceable=False)
+    root = Path(root).resolve()
+    store = (root / relative_path).resolve()
+    if not store.is_relative_to(root):
+        logger.warning(
+            "Canonical record of %s %s escapes storage root %s; not using it, "
+            "so results of this run stay full",
+            object_type, obj.getId(), storage_id,
+        )
+        return UnavailableCanonical(registrations[0], replaceable=False)
+    if store.is_dir():
+        return None
+    logger.warning(
+        "Canonical record of %s %s names %s:%s, which no longer exists; "
+        "exporting again and promoting a new canonical copy that replaces "
+        "the record", object_type, obj.getId(), storage_id, relative_path,
+    )
+    return UnavailableCanonical(registrations[0], replaceable=True)
+
+
 def attach_canonical_source(
     conn,
     obj,
@@ -1210,8 +1292,35 @@ def attach_canonical_source(
     source,
     annotation_writer=None,
     annotation_updater=None,
+    stale_registration=None,
 ):
-    """Create or update the object's single canonical registration."""
+    """Create or update the object's single canonical registration.
+
+    Args:
+        conn (BlitzGateway): OMERO connection of the requesting user.
+        obj (Any): The OMERO Image wrapper.
+        object_type (str): "Image".
+        source (CanonicalZarrSource): The canonical source to register.
+        annotation_writer (Optional[Callable]): Creates a new registration.
+        annotation_updater (Optional[Callable]): Updates a registration.
+        stale_registration (Optional[Any]): A registration whose store no
+            longer exists; it is overwritten with ``source``.
+
+    Returns:
+        Any: The written annotation, or None when nothing changed.
+
+    Raises:
+        ValueError: If the object has several or an invalid registration, or
+            the existing registration names different pixels.
+    """
+    updater = annotation_updater or _update_canonical_annotation
+    if stale_registration is not None:
+        logger.info(
+            "Replacing the canonical record of %s %s, whose store no longer "
+            "exists, with %s:%s", object_type, obj.getId(),
+            source.storage_root, source.relative_path,
+        )
+        return updater(stale_registration, source.to_annotation_values())
     existing = get_canonical_source(obj, object_type)
     if existing == source:
         return None
@@ -1231,7 +1340,6 @@ def attach_canonical_source(
                 f"Cannot replace canonical pixels for {object_type} "
                 f"{obj.getId()}"
             )
-        updater = annotation_updater or _update_canonical_annotation
         return updater(registrations[0], source.to_annotation_values())
     if registrations:
         raise ValueError(
@@ -1258,15 +1366,41 @@ def attach_canonical_plate_source(
     source,
     annotation_writer=None,
     annotation_updater=None,
+    stale_registration=None,
 ):
-    """Create or update one compact Plate canonical registration."""
+    """Create or update one compact Plate canonical registration.
+
+    Args:
+        conn (BlitzGateway): OMERO connection of the requesting user.
+        plate (Any): The OMERO Plate wrapper.
+        source (CanonicalPlateSource): The canonical source to register.
+        annotation_writer (Optional[Callable]): Creates a new registration.
+        annotation_updater (Optional[Callable]): Updates a registration.
+        stale_registration (Optional[Any]): A registration whose store no
+            longer exists; it is overwritten with the index of ``source``.
+
+    Returns:
+        Any: The written annotation, or None when nothing changed.
+
+    Raises:
+        ValueError: If the Plate has several or an invalid registration, or
+            the existing registration names different pixels.
+    """
+    updater = annotation_updater or _update_canonical_annotation
+    index = CanonicalPlateIndex.from_source(source)
+    if stale_registration is not None:
+        logger.info(
+            "Replacing the canonical record of Plate %s, whose store no "
+            "longer exists, with %s:%s", plate.getId(),
+            source.storage_root, source.relative_path,
+        )
+        return updater(stale_registration, index.to_annotation_values())
     existing = get_canonical_plate_source(plate)
     if existing == source:
         return None
     registrations = _canonical_registration_annotations(
         plate, CANONICAL_PLATE_SOURCE_NAMESPACE,
     )
-    index = CanonicalPlateIndex.from_source(source)
     if existing is not None:
         if len(registrations) != 1:
             raise ValueError(
@@ -1279,7 +1413,6 @@ def attach_canonical_plate_source(
             raise ValueError(
                 f"Cannot replace canonical pixels for Plate {plate.getId()}"
             )
-        updater = annotation_updater or _update_canonical_annotation
         return updater(registrations[0], index.to_annotation_values())
     if registrations:
         raise ValueError(
@@ -1381,8 +1514,13 @@ def promote_exported_image_zarr(
     semantic_guard_reader=None,
     promotion_service_factory=None,
     annotation_writer=None,
+    stale_registration=None,
 ):
-    """Verify a fresh Image export, commit it, annotate it, and restore a task copy."""
+    """Verify a fresh Image export, commit it, annotate it, and restore a task copy.
+
+    ``stale_registration`` is a record whose store no longer exists; the new
+    store's record overwrites it.
+    """
     storage_id, storage_root = select_object_storage_root(
         image, storage_roots)
     source_directory = derive_canonical_source_directory(image, storage_root)
@@ -1480,6 +1618,7 @@ def promote_exported_image_zarr(
         "Image",
         result.source,
         annotation_writer=annotation_writer,
+        stale_registration=stale_registration,
     )
     log(
         " Verified canonical Image %s generation %s at %s"
@@ -1500,6 +1639,7 @@ def index_existing_image_zarr(
     promotion_service_factory: Optional[Callable[..., Any]] = None,
     annotation_writer: Optional[Callable[..., Any]] = None,
     defer_identity: bool = False,
+    stale_registration: Optional[Any] = None,
 ) -> CanonicalZarrSource:
     """Index the authoritative managed backing Zarr without rereading OMERO.
 
@@ -1519,6 +1659,8 @@ def index_existing_image_zarr(
             this function.
         annotation_writer (Optional[Callable[..., Any]]): Writer of the
             OMERO annotation; defaults to ``post_map_annotation``.
+        stale_registration (Optional[Any]): A canonical record whose store
+            no longer exists; the new record overwrites it.
         defer_identity (bool): Skip measuring the pixel identity.
 
     Returns:
@@ -1582,6 +1724,7 @@ def index_existing_image_zarr(
         "Image",
         source,
         annotation_writer=annotation_writer,
+        stale_registration=stale_registration,
     )
     logger.info(
         "Using authoritative backing Zarr pixels for "
@@ -1736,6 +1879,7 @@ def index_existing_plate_zarr(
     identity_provider: Optional[Any] = None,
     annotation_writer: Optional[Callable[..., Any]] = None,
     defer_identity: bool = False,
+    stale_registration: Optional[Any] = None,
 ) -> CanonicalPlateSource:
     """Index a managed Plate Zarr in place using per-image identities.
 
@@ -1751,6 +1895,8 @@ def index_existing_plate_zarr(
             to ISCC-BIO.
         annotation_writer (Optional[Callable[..., Any]]): Writer of the
             OMERO annotations; defaults to ``post_map_annotation``.
+        stale_registration (Optional[Any]): A canonical record whose store
+            no longer exists; the new record overwrites it.
         defer_identity (bool): Skip measuring the pixel identities.
 
     Returns:
@@ -1778,6 +1924,7 @@ def index_existing_plate_zarr(
         plate,
         source,
         annotation_writer=annotation_writer,
+        stale_registration=stale_registration,
     )
     logger.info(
         "Indexed canonical Plate %s generation %s in place at %s:%s with "
@@ -1805,8 +1952,13 @@ def promote_exported_plate_zarr(
     identity_provider=None,
     canonical_store_factory=None,
     annotation_writer=None,
+    stale_registration=None,
 ):
-    """Atomically retain a fresh Plate export as its reusable canonical Zarr."""
+    """Atomically retain a fresh Plate export as its reusable canonical Zarr.
+
+    ``stale_registration`` is a record whose store no longer exists; the new
+    store's record overwrites it.
+    """
     storage_id, storage_root = select_object_storage_root(plate, storage_roots)
     source_directory = derive_canonical_source_directory(plate, storage_root)
     store_factory = canonical_store_factory or CanonicalStore
@@ -1843,6 +1995,7 @@ def promote_exported_plate_zarr(
         plate,
         source,
         annotation_writer=annotation_writer,
+        stale_registration=stale_registration,
     )
     logger.info(
         "Promoted canonical Plate %s generation %s to %s with %s image "
@@ -2528,6 +2681,19 @@ def save_as_zarr(
             materialized.labels,
         )
 
+    unavailable_canonical = None
+    if shallow_zarr_storage and not selected_pixel_export and not format_mismatch:
+        unavailable_canonical = find_unavailable_canonical_registration(
+            object,
+            "Plate" if data_type == constants.transfer.DATA_TYPE_PLATE else "Image",
+            storage_roots or {},
+        )
+    if unavailable_canonical is not None:
+        # The record names pixels that are not on disk: never reuse it or put
+        # it in the input snapshot. Export again and, when the storage root
+        # is there, promote a new store that replaces the record.
+        canonical_source = None
+
     source_path = None
     if not selected_pixel_export and not format_mismatch:
         source_path = select_zarr_source_path(
@@ -2549,7 +2715,13 @@ def save_as_zarr(
             shallow_zarr_storage
             and canonical_source is None
             and not selected_pixel_export
+            and (unavailable_canonical is None
+                 or unavailable_canonical.replaceable)
         ):
+            stale_registration = (
+                unavailable_canonical.registration
+                if unavailable_canonical is not None else None
+            )
             try:
                 if data_type == constants.transfer.DATA_TYPE_PLATE:
                     canonical_source = index_existing_plate_zarr(
@@ -2558,6 +2730,7 @@ def save_as_zarr(
                         source_path,
                         storage_roots or {},
                         defer_identity=True,
+                        stale_registration=stale_registration,
                     )
                 elif data_type == constants.transfer.DATA_TYPE_IMAGE:
                     canonical_source = index_existing_image_zarr(
@@ -2566,6 +2739,7 @@ def save_as_zarr(
                         source_path,
                         storage_roots or {},
                         defer_identity=True,
+                        stale_registration=stale_registration,
                     )
             except Exception as exc:
                 logger.warning(
@@ -2691,12 +2865,27 @@ def save_as_zarr(
             )
             logger.error(f"Critical error: {error_msg}")
             raise Exception(error_msg)
+        promotion_refused = (
+            unavailable_canonical is not None
+            and not unavailable_canonical.replaceable
+        )
+        if promotion_refused:
+            logger.info(
+                "Not promoting %s %s: its canonical record names a storage "
+                "root that is not available, so results of this run stay full",
+                data_type, object.getId(),
+            )
         if (
             shallow_zarr_storage
             and canonical_source is None
             and not selected_pixel_export
             and not format_mismatch
+            and not promotion_refused
         ):
+            stale_registration = (
+                unavailable_canonical.registration
+                if unavailable_canonical is not None else None
+            )
             try:
                 if data_type == constants.transfer.DATA_TYPE_PLATE:
                     canonical_source = promote_exported_plate_zarr(
@@ -2704,6 +2893,7 @@ def save_as_zarr(
                         object,
                         img_name,
                         storage_roots or {},
+                        stale_registration=stale_registration,
                     )
                 elif data_type == constants.transfer.DATA_TYPE_IMAGE:
                     canonical_source = promote_exported_image_zarr(
@@ -2711,6 +2901,7 @@ def save_as_zarr(
                         object,
                         img_name,
                         storage_roots or {},
+                        stale_registration=stale_registration,
                     )
             except Exception as exc:
                 logger.warning(
