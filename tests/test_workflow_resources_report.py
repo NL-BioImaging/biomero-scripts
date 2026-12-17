@@ -12,15 +12,13 @@ CHECK_SCRIPT = SOURCE_ROOT / "admin" / "SLURM_check_setup.py"
 
 def load_formatter():
     tree = ast.parse(CHECK_SCRIPT.read_text(encoding="utf-8"))
-    function = next((
-        node for node in tree.body
-        if isinstance(node, ast.FunctionDef)
-        and node.name == "format_workflow_resources"
-    ), None)
-    if function is None:
-        pytest.skip("format_workflow_resources is not in this source revision")
+    names = {"describe_job_resources", "format_workflow_resources"}
+    functions = [node for node in tree.body
+                 if isinstance(node, ast.FunctionDef) and node.name in names]
+    if len(functions) != len(names):
+        pytest.skip("the resources report is not in this source revision")
     namespace = {}
-    exec(compile(ast.Module(body=[function], type_ignores=[]),
+    exec(compile(ast.Module(body=functions, type_ignores=[]),
                  str(CHECK_SCRIPT), "exec"), namespace)
     return namespace["format_workflow_resources"]
 
@@ -59,6 +57,16 @@ def test_cpu_run_that_requests_a_gpu_is_flagged(format_resources):
 
 
 def test_run_choice_without_effect_is_flagged(format_resources):
-    text = format_resources({"wf": (resources("a"), resources("a"))}, False)
+    text = format_resources({"a": (resources("p"), resources("p")),
+                             "b": (resources("p"), resources("p"))}, False)
 
-    assert "per-run CPU/GPU choice does not change Slurm resources" in text
+    assert text.count(
+        "per-run CPU/GPU choice does not change Slurm resources") == 1
+
+
+def test_gpus_and_workflow_order(format_resources):
+    text = format_resources({"zeta": (resources("p"), resources("g", None, "a100:1", True)),
+                             "alpha": (resources("p"), resources("p"))}, True)
+
+    assert "zeta: p | g gpus a100:1" in text
+    assert text.index("alpha:") < text.index("zeta:")
