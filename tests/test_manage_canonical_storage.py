@@ -6,7 +6,7 @@ importer's ``CanonicalStore``. The importer's own tests cover ``evict``
 script classifies, selects and removes, and what it deletes in OMERO.
 """
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import importlib.util
 import json
 import os
@@ -20,6 +20,7 @@ from uuid import UUID
 import pytest
 
 from biomero_schema.zarr import (
+    CANONICAL_MARKER_NAME,
     CANONICAL_PLATE_IMAGE_NAMESPACE,
     CANONICAL_PLATE_SOURCE_NAMESPACE,
     CANONICAL_SOURCE_NAMESPACE,
@@ -32,7 +33,6 @@ SOURCE_ROOT = Path(os.environ.get(
     "BIOMERO_SCRIPTS_ROOT", Path(__file__).parents[1]
 ))
 SCRIPT_PATH = SOURCE_ROOT / "admin" / "BIOMERO_Manage_Canonical_Storage.py"
-MARKER_NAME = ".biomero-canonical.json"
 GROUP_ROOT = "group-3-data"
 OTHER_GROUP_ROOT = "group-4-data"
 
@@ -65,6 +65,46 @@ class CanonicalCreationLockUnavailable(RuntimeError):
     pass
 
 
+class CanonicalStoreDeletionFailed(RuntimeError):
+    def __init__(self, message, leftover):
+        super().__init__(message)
+        self.leftover = leftover
+
+
+class CanonicalStoreMoveBackFailed(RuntimeError):
+    def __init__(self, message, leftover):
+        super().__init__(message)
+        self.leftover = leftover
+
+
+def annotation_links(conn, object_type, namespace):
+    """Pages through links as the importer's ``annotation_links`` does."""
+    page_size = 2
+    offset = 0
+    while True:
+        params = sys.modules["omero.sys"].ParametersI().page(offset, page_size)
+        page = list(conn.getAnnotationLinks(object_type, ns=namespace, params=params))
+        yield from page
+        if len(page) < page_size:
+            return
+        offset += len(page)
+
+
+def managed_locators(value):
+    """Collects locations as the importer's ``managed_locators`` does."""
+    locators = set()
+    items = ()
+    if isinstance(value, dict):
+        if value.get("storageRoot") and value.get("relativePath"):
+            locators.add((str(value["storageRoot"]), str(value["relativePath"])))
+        items = value.values()
+    elif isinstance(value, (list, tuple)):
+        items = value
+    for item in items:
+        locators |= managed_locators(item)
+    return locators
+
+
 class FakeSource:
     """A marker source: what ``promoted_source`` returns."""
 
@@ -87,13 +127,16 @@ class FakeCanonicalStore:
 
     evictions = []
     lock_unavailable = False
+    # None, "delete" (deletion stops after before_delete) or "move back"
+    # (the final check keeps the store, but it cannot be moved back).
+    failure = None
 
     def __init__(self, storage_root):
         self.storage_root = Path(storage_root).resolve()
 
     def promoted_source(self, relative_path):
         path = self.storage_root / relative_path
-        marker = path / MARKER_NAME
+        marker = path / CANONICAL_MARKER_NAME
         if path.parent.name != ".processed" or not marker.is_file():
             raise InvalidCanonicalStore(f"not promoted: {path}")
         return FakeSource(json.loads(marker.read_text(encoding="utf-8"))["source"])
@@ -104,11 +147,24 @@ class FakeCanonicalStore:
         if FakeCanonicalStore.lock_unavailable:
             raise CanonicalCreationLockUnavailable("no locks available")
         size = measure(path)
-        if is_referenced():
+        leftover = path.with_name(f".pruning-0.{path.name}")
+        path.rename(leftover)
+        try:
+            referenced = is_referenced()
+            if not referenced and before_delete is not None:
+                before_delete()
+        except BaseException:
+            leftover.rename(path)
+            raise
+        if referenced or FakeCanonicalStore.failure == "move back":
+            if FakeCanonicalStore.failure == "move back":
+                raise CanonicalStoreMoveBackFailed("cannot move back", leftover)
+            leftover.rename(path)
             return EvictionResult(path, size, False)
-        if before_delete is not None:
-            before_delete()
-        shutil.rmtree(path)
+        if FakeCanonicalStore.failure == "delete":
+            (leftover / "0" / "chunk").unlink()
+            raise CanonicalStoreDeletionFailed("busy", leftover)
+        shutil.rmtree(leftover)
         return EvictionResult(path, size, True)
 
 
@@ -135,8 +191,12 @@ def _install_fake_modules(monkeypatch):
     canonical_store.CanonicalCreationLocked = CanonicalCreationLocked
     canonical_store.CanonicalCreationLockUnavailable = CanonicalCreationLockUnavailable
     canonical_store.CanonicalStore = FakeCanonicalStore
+    canonical_store.CanonicalStoreDeletionFailed = CanonicalStoreDeletionFailed
+    canonical_store.CanonicalStoreMoveBackFailed = CanonicalStoreMoveBackFailed
     canonical_store.InvalidCanonicalStore = InvalidCanonicalStore
     canonical_store.StoreSize = StoreSize
+    canonical_store.annotation_links = annotation_links
+    canonical_store.managed_locators = managed_locators
     canonical_store.measure_store = measure
     for name, module in {
         "omero": omero, "omero.scripts": omero.scripts, "omero.gateway": gateway,
@@ -153,6 +213,7 @@ def script(monkeypatch):
     _install_fake_modules(monkeypatch)
     FakeCanonicalStore.evictions = []
     FakeCanonicalStore.lock_unavailable = False
+    FakeCanonicalStore.failure = None
     spec = importlib.util.spec_from_file_location("manage_canonical_storage", SCRIPT_PATH)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -213,6 +274,15 @@ class FakeTracker:
         return {"inputs": value() if callable(value) else value}
 
 
+def canonical_input(object_type, object_id, relative_path, ordinal=0):
+    """One recorded workflow input in the ``CanonicalInput`` wire form."""
+    source = source_payload(object_type, object_id, relative_path)
+    item = {"ordinal": ordinal, "selectedObjectType": object_type, "selectedObjectId": object_id,
+            "transferArtifact": f"{object_type}-{object_id}.zarr", "labels": []}
+    item["source" if object_type == "Image" else "plateSource"] = source
+    return item
+
+
 def workflow_row(workflow_id, status, started, group=3):
     return SimpleNamespace(workflow_id=UUID(workflow_id), status=status, group=group, start_time=started)
 
@@ -248,7 +318,7 @@ def promote(root, object_type, object_id, size=100):
     store = root / relative_path
     (store / "0").mkdir(parents=True)
     (store / "0" / "chunk").write_bytes(b"x" * size)
-    (store / MARKER_NAME).write_text(json.dumps({
+    (store / CANONICAL_MARKER_NAME).write_text(json.dumps({
         "markerSchema": 1, "state": "committed",
         "source": source_payload(object_type, object_id, relative_path)}), encoding="utf-8")
     return relative_path
@@ -326,8 +396,8 @@ def stack(tmp_path, monkeypatch, script):
     rows = [workflow_row(RUNNING, "RUNNING", datetime.now(timezone.utc).replace(tzinfo=None)),
             workflow_row(FINISHED, "DONE", long_ago)]
     tracker = FakeTracker({
-        RUNNING: [{"source": source_payload("Image", 5, paths["in use"])}],
-        FINISHED: [{"source": source_payload("Image", 1, paths["unused"])}],
+        RUNNING: [canonical_input("Image", 5, paths["in use"])],
+        FINISHED: [canonical_input("Image", 1, paths["unused"])],
     })
     use_workflows(monkeypatch, script, rows)
     monkeypatch.setattr(script, "load_managed_storage_roots",
@@ -422,7 +492,7 @@ def test_prune_writes_the_report_before_removing(script, stack, monkeypatch):
 
 def test_final_check_keeps_a_store_a_new_workflow_started_using(script, stack, monkeypatch):
     late = "11111111-0000-0000-0000-000000000003"
-    stack.tracker.inputs[late] = [{"source": source_payload("Image", 1, stack.paths["unused"])}]
+    stack.tracker.inputs[late] = [canonical_input("Image", 1, stack.paths["unused"])]
 
     def start_workflow_after_report():
         if not any(str(row.workflow_id) == late for row in stack.rows):
@@ -459,7 +529,8 @@ def test_unreadable_inputs_of_an_unfinished_workflow_refuse_prune(script, stack)
 
     report, _ = run(script, stack, action="Prune", dry_run=False)
 
-    assert any("cannot be read" in refusal for refusal in report["pruneRefusals"])
+    assert report["pruneRefusals"] == [
+        f"the inputs of unfinished workflow {RUNNING} cannot be read (event store unavailable)"]
     assert FakeCanonicalStore.evictions == []
 
 
@@ -491,7 +562,9 @@ def test_unreadable_manifest_refuses_prune(script, stack):
 
     report, _ = run(script, stack, action="Prune", dry_run=False)
 
-    assert any("cannot be read" in refusal for refusal in report["pruneRefusals"])
+    assert report["pruneRefusals"] == [
+        "1 shallow references cannot be read, so their canonicals are unknown (listed in the report)"]
+    assert report["unreadable"] == [str(broken / SHALLOW_COLLECTION_MANIFEST)]
     assert FakeCanonicalStore.evictions == []
 
 
@@ -505,12 +578,20 @@ def test_record_of_another_object_counts_as_a_use(script, stack):
     assert states(report)[stack.paths["unused"]] == ("promoted", "referenced")
 
 
+def removable_paths(report):
+    return sorted(item["relativePath"] for item in report["stores"] if item["removable"])
+
+
 def test_filters_select_by_group_age_and_size(script, stack):
+    every_prunable = sorted([stack.paths["unused"], stack.paths["orphaned"], stack.paths["unused plate"]])
     report, _ = run(script, stack, action="Prune", dry_run=True, minimum_size_mb=1)
     assert report["reclaimable"]["count"] == 0
 
     report, _ = run(script, stack, action="Prune", dry_run=True, group_id=4)
     assert report["reclaimable"]["count"] == 0
+
+    report, _ = run(script, stack, action="Prune", dry_run=True, group_id=3)
+    assert removable_paths(report) == every_prunable
 
     report, _ = run(script, stack, action="Prune", dry_run=True, not_used_for_days=365)
     removable = [item["relativePath"] for item in report["stores"] if item["removable"]]
@@ -530,7 +611,7 @@ def test_no_file_lock_keeps_every_store_of_that_root(script, stack):
     assert stack.conn.deleted == []
 
 
-def test_interrupted_prune_folder_is_reported_and_never_descended(script, stack, monkeypatch):
+def test_interrupted_prune_folder_is_reported_and_never_descended(script, stack):
     leftover = stack.root / "project" / ".processed" / ".pruning-abc.Image-9.ome.zarr"
     shallow_result(leftover, "inside", stack.paths["unused"])
 
@@ -569,3 +650,195 @@ def test_result_folder_without_zarr_suffix_counts_as_a_use(script, stack):
     report, _ = run(script, stack)
 
     assert states(report)[stack.paths["unused"]] == ("promoted", "referenced")
+
+
+def plate_shallow_reference(result_id, annotation_id, source_plate_id, relative_path):
+    values = {
+        "schema": "2", "storageRoot": OTHER_GROUP_ROOT, "relativePath": relative_path,
+        "workflowId": "11111111-1111-1111-1111-111111111111", "transferArtifact": "plate.zarr",
+        "sourceObjectId": str(source_plate_id), "sourceGeneration": "1", "imageNodeCount": "1",
+        "interchangeProfile": "ngff-0.4-zarr-v2", "format": "biomero-shallow-zarr",
+    }
+    return ("Plate", SHALLOW_COLLECTION_NAMESPACE), Link("Plate", result_id, annotation_id, values)
+
+
+def add_link(stack, key_and_link):
+    key, link = key_and_link
+    stack.conn.links.setdefault(key, []).append(link)
+
+
+def test_plate_result_without_a_readable_manifest_keeps_its_source_plates_canonical(script, stack):
+    add_link(stack, plate_shallow_reference(950, 195, 7, "results/missing-plate.zarr"))
+
+    report, _ = run(script, stack)
+
+    items = {item["relativePath"]: item for item in report["stores"]}
+    assert items[stack.paths["unused plate"]]["state"] == "referenced"
+    assert items[stack.paths["unused plate"]]["results"] == ["Plate 950"]
+
+
+def test_schema_1_omero_reference_refuses_prune(script, stack):
+    add_link(stack, (("Image", SHALLOW_COLLECTION_NAMESPACE),
+                     Link("Image", 960, 196, {"schema": "1", "storageRoot": GROUP_ROOT})))
+
+    report, _ = run(script, stack, action="Prune", dry_run=False)
+
+    assert report["pruneRefusals"] == [
+        "0 shallow result stores and 1 OMERO references still use schema 1, so references cannot be "
+        "counted reliably; run BIOMERO Migrate Shallow Storage first"]
+    assert FakeCanonicalStore.evictions == []
+
+
+def test_undecodable_omero_reference_refuses_prune(script, stack):
+    add_link(stack, (("Image", SHALLOW_COLLECTION_NAMESPACE),
+                     Link("Image", 961, 197, {"schema": "2", "storageRoot": GROUP_ROOT})))
+
+    report, _ = run(script, stack, action="Prune", dry_run=False)
+
+    assert report["unreadable"] == ["Image 961"]
+    assert report["pruneRefusals"] == [
+        "1 shallow references cannot be read, so their canonicals are unknown (listed in the report)"]
+    assert FakeCanonicalStore.evictions == []
+
+
+def run_with_change_before_prune(script, stack, monkeypatch, change):
+    original = script.prune_entries
+
+    def prune_after_change(*args, **kwargs):
+        change()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(script, "prune_entries", prune_after_change)
+    return run(script, stack, action="Prune", dry_run=False)
+
+
+def test_final_check_keeps_stores_of_a_group_a_new_workflow_blocks(script, stack, monkeypatch):
+    late = "11111111-0000-0000-0000-000000000004"
+    stack.tracker.inputs[late] = []
+
+    report, _ = run_with_change_before_prune(
+        script, stack, monkeypatch, lambda: stack.rows.append(workflow_row(late, "RUNNING", datetime(2026, 12, 1))))
+
+    outcomes = {item["outcome"] for item in report["stores"] if item["removable"]}
+    assert outcomes == {"kept: a workflow started using it"}
+    assert stack.conn.deleted == []
+
+
+def test_final_check_keeps_stores_when_running_workflows_cannot_be_read(script, stack, monkeypatch):
+    def break_event_store():
+        stack.tracker.inputs[RUNNING] = ConnectionError("event store unavailable")
+
+    report, _ = run_with_change_before_prune(script, stack, monkeypatch, break_event_store)
+
+    outcomes = {item["outcome"] for item in report["stores"] if item["removable"]}
+    assert outcomes == {"kept: a workflow started using it"}
+    assert stack.conn.deleted == []
+
+
+def test_size_filter_counts_decimal_megabytes(script, stack):
+    small = promote(stack.root, "Image", 10, size=500_000)
+    large = promote(stack.root, "Image", 11, size=1_500_000)
+    stack.conn.existing |= {("Image", 10), ("Image", 11)}
+
+    report, _ = run(script, stack, action="Prune", dry_run=True, minimum_size_mb=1)
+
+    assert removable_paths(report) == [large]
+    assert small not in removable_paths(report)
+
+
+def test_store_this_worker_cannot_delete_is_kept_with_the_reason(script, stack, monkeypatch):
+    locked_store = stack.root / stack.paths["orphaned"]
+    real_access = script.os.access
+    monkeypatch.setattr(script.os, "access",
+                        lambda path, mode: False if Path(path) == locked_store else real_access(path, mode))
+
+    report, _ = run(script, stack, action="Prune", dry_run=False)
+
+    items = {item["relativePath"]: item for item in report["stores"]}
+    assert items[stack.paths["orphaned"]]["removable"] is False
+    assert items[stack.paths["orphaned"]]["decision"] == (
+        "cannot remove: this worker has no write permission on the store or its folder")
+    assert locked_store.is_dir()
+    assert report["removed"]["count"] == 2
+
+
+def test_parent_root_of_the_group_roots_is_not_walked_twice(script, stack, monkeypatch):
+    leftover = stack.root / "project" / ".processed" / ".pruning-abc.Image-9.ome.zarr"
+    leftover.mkdir()
+    alone, _ = run(script, stack)
+    roots = {GROUP_ROOT: stack.root, OTHER_GROUP_ROOT: stack.other_root, "import-mount-data": stack.root.parent}
+    monkeypatch.setattr(script, "load_managed_storage_roots", lambda: roots)
+
+    report, _ = run(script, stack)
+
+    assert report["leftovers"] == [str(leftover)]
+    assert [(item["storageRoot"], item["relativePath"], item["state"]) for item in report["stores"]] == [
+        (item["storageRoot"], item["relativePath"], item["state"]) for item in alone["stores"]]
+
+
+def test_failed_deletion_is_reported_as_failed_not_kept(script, stack):
+    FakeCanonicalStore.failure = "delete"
+
+    report, path = run(script, stack, action="Prune", dry_run=False)
+
+    items = {item["relativePath"]: item for item in report["stores"]}
+    outcome = items[stack.paths["unused"]]["outcome"]
+    leftover = stack.root / "project" / ".processed" / ".pruning-0.Image-1.ome.zarr"
+    assert outcome == f"failed: records removed, store partly deleted at {leftover}; delete it by hand"
+    assert len(report["failed"]) == 3
+    assert report["removed"]["count"] == 0
+    assert ("Annotation", [101], "3") in stack.conn.deleted
+    assert "3 removals failed partway" in script.summary_message(report, path)
+
+
+def test_failed_move_back_is_reported_with_the_store_location(script, stack):
+    FakeCanonicalStore.failure = "move back"
+
+    report, _ = run(script, stack, action="Prune", dry_run=False)
+
+    items = {item["relativePath"]: item for item in report["stores"]}
+    leftover = stack.root / "project" / ".processed" / ".pruning-0.Image-1.ome.zarr"
+    assert items[stack.paths["unused"]]["outcome"] == (
+        f"failed: store left complete at {leftover}; rename it back to Image-1.ome.zarr")
+
+
+def test_omero_error_keeps_the_store_and_the_other_removals_go_on(script, stack):
+    def delete_fails_for_image_1(object_type, ids, wait=False):
+        if ids == [101]:
+            raise RuntimeError("OMERO unavailable")
+        stack.conn.deleted.append((object_type, list(ids), stack.conn.group))
+
+    stack.conn.deleteObjects = delete_fails_for_image_1
+
+    report, path = run(script, stack, action="Prune", dry_run=False)
+
+    items = {item["relativePath"]: item for item in report["stores"]}
+    assert items[stack.paths["unused"]]["outcome"] == "kept: removal failed (OMERO unavailable)"
+    assert (stack.root / stack.paths["unused"] / "0" / "chunk").is_file()
+    assert report["removed"]["count"] == 2
+    assert json.loads(path.read_text(encoding="utf-8")) == report
+
+
+def test_report_totals_per_group(script, stack):
+    report, _ = run(script, stack, action="Prune", dry_run=True)
+
+    group = report["groups"]["3"]
+    assert group["reclaimable"]["count"] == 3
+    assert group["totals"]["in use"]["count"] == 1
+    assert sum(total["count"] for total in group["totals"].values()) == len(report["stores"])
+
+
+def test_report_message_says_why_prune_would_be_refused(script, stack):
+    stack.tracker = None
+
+    report, path = run(script, stack)
+
+    assert ("Prune would be refused: workflow tracking is not available, so running workflows cannot be "
+            "checked.") in script.summary_message(report, path)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_report_file_is_readable_only_by_the_worker_user(script, stack):
+    _, path = run(script, stack)
+
+    assert path.stat().st_mode & 0o777 == 0o600

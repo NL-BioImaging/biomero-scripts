@@ -6,6 +6,7 @@ record or put it in the input snapshot; it exports again and, when the
 storage root is mounted, promotes a new store that replaces the record.
 """
 import ast
+import json
 import logging
 from pathlib import Path
 from types import SimpleNamespace
@@ -140,6 +141,27 @@ def test_record_of_another_object_or_without_location_is_not_touched(tmp_path, r
     assert found is None
 
 
+def test_record_escaping_its_root_is_not_replaceable(tmp_path):
+    helpers = load_helpers()
+    (tmp_path / "root").mkdir()
+    record = image_record("../outside/.processed/Image-42.ome.zarr")
+
+    found = helpers["find_unavailable_canonical_registration"](
+        OmeroObject(42, [record]), "Image", {"group-3-data": tmp_path / "root"})
+
+    assert (found.registration, found.replaceable) == (record, False)
+
+
+def test_object_with_several_registrations_is_not_checked(tmp_path):
+    helpers = load_helpers()
+    records = [image_record("a/.processed/Image-42.ome.zarr"), image_record("b/.processed/Image-42.ome.zarr")]
+
+    found = helpers["find_unavailable_canonical_registration"](
+        OmeroObject(42, records), "Image", {"group-3-data": tmp_path})
+
+    assert found is None
+
+
 def test_stale_image_record_is_overwritten_without_comparing_pixels():
     helpers = load_helpers()
     helpers["get_canonical_source"] = lambda *_args: pytest.fail("the stale record is not compared")
@@ -182,36 +204,86 @@ def define_unavailable_class(namespace):
     return namespace["UnavailableCanonical"]
 
 
-def run_with_missing_store(tmp_path, monkeypatch, kind, replaceable):
+NEW_SOURCE = SimpleNamespace(name="new canonical source")
+STORAGE_ROOTS = {"group-3-data": Path("/storage/group-3-data")}
+
+
+def run_with_missing_store(tmp_path, monkeypatch, kind, replaceable, reusable_path=None):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "batch").mkdir()
-    save, commands, _, promotions, selections, _ = load_save_as_zarr(tmp_path, shallow_reference=None)
+    save, commands, _, _, selections, _ = load_save_as_zarr(
+        tmp_path, shallow_reference=None, reusable_path=reusable_path)
     stale_record = object()
     unavailable = define_unavailable_class(save.__globals__)(stale_record, replaceable)
-    save.__globals__["find_unavailable_canonical_registration"] = lambda *_args: unavailable
+    checks = []
+    promotions = []
+    indexings = []
+
+    def find_unavailable(*args):
+        checks.append(args)
+        return unavailable
+
+    def record(calls):
+        def create_source(*args, **kwargs):
+            calls.append((args, kwargs))
+            return NEW_SOURCE
+        return create_source
+
+    save.__globals__.update({
+        "find_unavailable_canonical_registration": find_unavailable,
+        f"promote_exported_{kind.lower()}_zarr": record(promotions),
+        f"index_existing_{kind.lower()}_zarr": record(indexings),
+    })
     stale_source = SimpleNamespace(interchange_profile="ngff-0.4-zarr-v2")
     result = save(SimpleNamespace(host="omero"), "session", ImageObject(), "batch", kind, "0.4",
-                  canonical_source=stale_source, shallow_zarr_storage=True)
-    return result, commands, promotions, selections, stale_record
+                  canonical_source=stale_source, storage_roots=STORAGE_ROOTS, shallow_zarr_storage=True)
+    return SimpleNamespace(result=result, commands=commands, promotions=promotions, indexings=indexings,
+                           selections=selections, stale_record=stale_record, checks=checks)
 
 
 @pytest.mark.parametrize("kind", ["Image", "Plate"])
 def test_missing_store_is_exported_and_promoted_again_replacing_the_record(tmp_path, monkeypatch, kind):
-    result, commands, promotions, selections, stale_record = run_with_missing_store(
-        tmp_path, monkeypatch, kind, replaceable=True)
+    run = run_with_missing_store(tmp_path, monkeypatch, kind, replaceable=True)
 
-    assert len(commands) == 1 and f"{kind}:42" in commands[0]
-    assert selections[0][1] is None, "the stale record must not be offered for reuse"
-    assert len(promotions) == 1
-    assert promotions[0][1]["stale_registration"] is stale_record
-    assert result[0] is None, "the stale record must not enter the input snapshot"
+    assert [check[1:] for check in run.checks] == [(kind, STORAGE_ROOTS)]
+    assert len(run.commands) == 1 and f"{kind}:42" in run.commands[0]
+    assert run.selections[0][1] is None, "the stale record must not be offered for reuse"
+    assert len(run.promotions) == 1
+    assert run.promotions[0][1]["stale_registration"] is run.stale_record
+    assert run.result[0] is NEW_SOURCE, "the new promotion, not the stale record, enters the input snapshot"
+
+
+def reusable_zarr(tmp_path):
+    reusable = tmp_path / "legacy.zarr"
+    reusable.mkdir()
+    (reusable / ".zgroup").write_text(json.dumps({"zarr_format": 2}))
+    return reusable
+
+
+@pytest.mark.parametrize("kind", ["Image", "Plate"])
+def test_missing_store_with_a_reusable_zarr_is_indexed_replacing_the_record(tmp_path, monkeypatch, kind):
+    run = run_with_missing_store(tmp_path, monkeypatch, kind, replaceable=True,
+                                 reusable_path=reusable_zarr(tmp_path))
+
+    assert run.commands == []
+    assert len(run.indexings) == 1
+    assert run.indexings[0][1]["stale_registration"] is run.stale_record
+    assert run.result[0] is NEW_SOURCE
+
+
+@pytest.mark.parametrize("kind", ["Image", "Plate"])
+def test_record_on_an_unmounted_root_is_not_replaced_by_indexing(tmp_path, monkeypatch, kind):
+    run = run_with_missing_store(tmp_path, monkeypatch, kind, replaceable=False,
+                                 reusable_path=reusable_zarr(tmp_path))
+
+    assert run.indexings == []
+    assert run.result[0] is None
 
 
 @pytest.mark.parametrize("kind", ["Image", "Plate"])
 def test_record_on_an_unmounted_root_keeps_results_full(tmp_path, monkeypatch, kind):
-    result, commands, promotions, _, _ = run_with_missing_store(
-        tmp_path, monkeypatch, kind, replaceable=False)
+    run = run_with_missing_store(tmp_path, monkeypatch, kind, replaceable=False)
 
-    assert len(commands) == 1
-    assert promotions == []
-    assert result[0] is None
+    assert len(run.commands) == 1
+    assert run.promotions == []
+    assert run.result[0] is None
