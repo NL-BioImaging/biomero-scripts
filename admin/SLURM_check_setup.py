@@ -31,6 +31,8 @@ Setup Validation:
 - Converter tool availability
 - Data file inventory
 - Per-image array logs and structured status
+- Configured Slurm resources (partition, gres, gpus) of each workflow's CPU
+  and GPU run
 
 Administrative Use:
 - Initial setup verification after installation
@@ -141,7 +143,15 @@ def format_metadata_maintenance_status(requests):
 
 
 def describe_job_resources(job):
-    """One cell of the resources table: partition, gres and gpus."""
+    """One cell of the resources table: partition, gres and gpus.
+
+    Args:
+        job (JobResources): The resources of one run, from
+            ``biomero.cluster_load``.
+
+    Returns:
+        str: The partition (or the scheduler default), then gres and gpus.
+    """
     text = job.partition or "(scheduler default)"
     if job.gres:
         text += f" gres {job.gres}"
@@ -157,6 +167,10 @@ def format_workflow_resources(resources, inject_gpu_flag):
         resources: Workflow name -> (CPU run, GPU run) as
             ``biomero.cluster_load.JobResources``.
         inject_gpu_flag: Whether a run's CPU/GPU choice is applied.
+
+    Returns:
+        str: One line per workflow, with a note line where a setting
+        surprises (a GPU on CPU runs, a run choice without effect).
     """
     lines = ["Resources per workflow, configured (CPU run | GPU run):"]
     for name, (cpu, gpu) in sorted(resources.items()):
@@ -172,7 +186,14 @@ def format_workflow_resources(resources, inject_gpu_flag):
 
 
 def workflow_resources_message(slurm_client):
-    """The resources report; a failure only loses this block of the check."""
+    """The resources report; a failure only loses this block of the check.
+
+    Args:
+        slurm_client (SlurmClient): The client of the running check.
+
+    Returns:
+        str: The report, or a one-line notice when it cannot be resolved.
+    """
     try:
         return format_workflow_resources({
             name: (slurm_client.get_workflow_resources(name, False),
