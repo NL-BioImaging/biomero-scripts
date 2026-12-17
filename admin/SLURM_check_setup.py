@@ -31,6 +31,8 @@ Setup Validation:
 - Converter tool availability
 - Data file inventory
 - Per-image array logs and structured status
+- Configured Slurm resources (partition, gres, gpus) of each workflow's CPU
+  and GPU run
 
 Administrative Use:
 - Initial setup verification after installation
@@ -57,10 +59,14 @@ from biomero.maintenance import metadata_refresh_statuses
 import logging
 import os
 import sys
+from typing import TYPE_CHECKING, Dict, Tuple
 import pkg_resources
 
 # Version constant for easy version management
 VERSION = "2.9.0"
+
+if TYPE_CHECKING:
+    from biomero.cluster_load import JobResources
 
 logger = logging.getLogger(__name__)
 # Ping interval of the OMERO session keepalive; stays well below OMERO's
@@ -140,6 +146,77 @@ def format_metadata_maintenance_status(requests):
     return '\n'.join(lines)
 
 
+def describe_job_resources(job: "JobResources") -> str:
+    """One cell of the resources table: partition, gres and gpus.
+
+    Args:
+        job (JobResources): The resources of one run, from
+            ``biomero.cluster_load``.
+
+    Returns:
+        str: The partition (or the scheduler default), then gres and gpus.
+    """
+    text = job.partition or "(scheduler default)"
+    if job.gres:
+        text += f" gres {job.gres}"
+    if job.gpus:
+        text += f" gpus {job.gpus}"
+    return text
+
+
+def format_workflow_resources(
+        resources: "Dict[str, Tuple[JobResources, JobResources]]",
+        inject_gpu_flag: bool) -> str:
+    """Table of the configured Slurm resources of each workflow's runs.
+
+    Args:
+        resources (Dict[str, Tuple[JobResources, JobResources]]): Workflow
+            name -> (CPU run, GPU run) as ``biomero.cluster_load.JobResources``.
+        inject_gpu_flag (bool): Whether a run's CPU/GPU choice is applied.
+
+    Returns:
+        str: One line per workflow, with a note line where a setting
+        surprises (a GPU on CPU runs, a run choice without effect).
+    """
+    lines = ["Resources per workflow, configured (CPU run | GPU run):"]
+    for name, (cpu, gpu) in sorted(resources.items()):
+        lines.append(f"  {name}: {describe_job_resources(cpu)} | "
+                     f"{describe_job_resources(gpu)}")
+        if cpu.requests_gpu:
+            lines.append("    ! CPU runs also request a GPU")
+    if not inject_gpu_flag:
+        lines.append("  ! per-run CPU/GPU choice does not change Slurm "
+                     "resources (inject_gpu_flag is off); each workflow "
+                     "follows its own default")
+    return "\n".join(lines)
+
+
+def workflow_resources_message(slurm_client: SlurmClient) -> str:
+    """The resources report; a failure only loses this block of the check.
+
+    Args:
+        slurm_client (SlurmClient): The client of the running check.
+
+    Returns:
+        str: The report, or a one-line notice when it cannot be resolved.
+    """
+    try:
+        workflow_names = list(slurm_client.slurm_model_paths)
+        logger.debug(f"Resolving the resources of {len(workflow_names)} "
+                     "workflows")
+        resources_per_workflow = {
+            name: (slurm_client.get_workflow_resources(name, False),
+                   slurm_client.get_workflow_resources(name, True))
+            for name in workflow_names}
+        report = format_workflow_resources(
+            resources_per_workflow, slurm_client.inject_gpu_flag)
+        logger.debug(f"Workflow resources report:\n{report}")
+        return report
+    except Exception:
+        logger.exception("Could not resolve the workflow resources")
+        return "Resources per workflow: unavailable; see activity log."
+
+
 def runScript():
     """Main entry point for SLURM setup validation script.
     
@@ -154,6 +231,7 @@ def runScript():
         - Converter tool availability
         - Data file inventory
         - Per-image array log and status location
+        - Configured Slurm resources of each workflow's CPU and GPU run
     
     Results are displayed to the user with concise per-image failure reasons.
     """
@@ -225,6 +303,7 @@ def runScript():
                 f"\n>> Per-image logs and structured status: "
                 f"{slurmClient.slurm_script_path}/image-pulls"
             )
+            message += "\n\n" + workflow_resources_message(slurmClient)
             
             logger.info(message)
 
