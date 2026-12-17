@@ -59,11 +59,14 @@ from biomero.maintenance import metadata_refresh_statuses
 import logging
 import os
 import sys
-from typing import Dict, Tuple
+from typing import TYPE_CHECKING, Dict, Tuple
 import pkg_resources
 
 # Version constant for easy version management
 VERSION = "2.9.0"
+
+if TYPE_CHECKING:
+    from biomero.cluster_load import JobResources
 
 logger = logging.getLogger(__name__)
 # Ping interval of the OMERO session keepalive; stays well below OMERO's
