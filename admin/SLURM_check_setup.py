@@ -140,6 +140,33 @@ def format_metadata_maintenance_status(requests):
     return '\n'.join(lines)
 
 
+def format_workflow_resources(resources, inject_gpu_flag):
+    """Table of the configured Slurm resources of each workflow's runs.
+
+    Args:
+        resources: Workflow name -> (CPU run, GPU run) as
+            ``biomero.cluster_load.JobResources``.
+        inject_gpu_flag: Whether a run's CPU/GPU choice is applied.
+    """
+    def describe(job):
+        text = job.partition or "(scheduler default)"
+        if job.gres:
+            text += f" gres {job.gres}"
+        if job.gpus:
+            text += f" gpus {job.gpus}"
+        return text
+
+    lines = ["Resources per workflow, configured (CPU run | GPU run):"]
+    for name, (cpu, gpu) in sorted(resources.items()):
+        lines.append(f"  {name}: {describe(cpu)} | {describe(gpu)}")
+        if cpu.requests_gpu:
+            lines.append("    ! CPU runs also request a GPU")
+        if not inject_gpu_flag:
+            lines.append("    ! per-run CPU/GPU choice does not change "
+                         "Slurm resources")
+    return "\n".join(lines)
+
+
 def runScript():
     """Main entry point for SLURM setup validation script.
     
@@ -225,6 +252,11 @@ def runScript():
                 f"\n>> Per-image logs and structured status: "
                 f"{slurmClient.slurm_script_path}/image-pulls"
             )
+            message += "\n\n" + format_workflow_resources({
+                name: (slurmClient.get_workflow_resources(name, False),
+                       slurmClient.get_workflow_resources(name, True))
+                for name in slurmClient.slurm_model_paths},
+                slurmClient.inject_gpu_flag)
             
             logger.info(message)
 
