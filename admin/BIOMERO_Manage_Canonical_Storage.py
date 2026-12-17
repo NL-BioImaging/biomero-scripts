@@ -44,7 +44,6 @@ from biomero.database import EngineManager, WorkflowProgressView
 from omero import scripts
 from omero.gateway import BlitzGateway
 from omero.rtypes import rstring, unwrap
-from omero.sys import ParametersI
 
 from biomero_schema.zarr import (
     CANONICAL_PLATE_IMAGE_NAMESPACE,
@@ -62,8 +61,12 @@ from biomero_importer.utils.canonical_store import (
     CanonicalCreationLocked,
     CanonicalCreationLockUnavailable,
     CanonicalStore,
+    CanonicalStoreDeletionFailed,
+    CanonicalStoreMoveBackFailed,
     InvalidCanonicalStore,
     StoreSize,
+    annotation_links,
+    managed_locators,
     measure_store,
 )
 from biomero_shallower.result_zarr import load_managed_storage_roots
@@ -84,7 +87,6 @@ REPORT_DIRECTORY = "Report Directory (optional)"
 DEFAULT_REPORT_DIRECTORY = "/data/biomero-canonical-storage"
 CANONICAL_STORE_NAME = re.compile(r"(Image|Plate)-([1-9][0-9]*)\.ome\.zarr")
 GROUP_STORAGE_ROOT = re.compile(r"group-([0-9]+)-data")
-ANNOTATION_PAGE_SIZE = 500
 BYTES_PER_MB = 1_000_000
 
 STATE_IN_USE = "in use"
@@ -96,6 +98,8 @@ STATE_MISSING = "missing"
 STATES = (STATE_IN_USE, STATE_REFERENCED, STATE_STRANDED, STATE_UNUSED,
           STATE_ORPHANED, STATE_MISSING)
 PRUNABLE_STATES = (STATE_UNUSED, STATE_ORPHANED)
+OUTCOME_REMOVED = "removed"
+OUTCOME_FAILED = "failed"
 KIND_PROMOTED = "promoted"
 KIND_INDEXED = "indexed in place"
 KIND_MISSING = "missing"
@@ -182,17 +186,8 @@ def _normalize_locator(storage_root: Any, relative_path: Any) -> Locator:
 
 
 def _locators_in(value: Any) -> Set[Locator]:
-    """Collect every managed storage locator in a contract tree."""
-    locators = set()
-    if isinstance(value, dict):
-        if "storageRoot" in value and "relativePath" in value:
-            locators.add(_normalize_locator(value["storageRoot"], value["relativePath"]))
-        for item in value.values():
-            locators.update(_locators_in(item))
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            locators.update(_locators_in(item))
-    return locators
+    """Collect every managed storage locator in a contract tree, normalized."""
+    return {_normalize_locator(*locator) for locator in managed_locators(value)}
 
 
 def _source_objects_in(value: Any) -> Set[ObjectKey]:
@@ -229,18 +224,6 @@ def format_bytes(size: int) -> str:
     return f"{size} B"
 
 
-def _annotation_links(conn: BlitzGateway, object_type: str, namespace: str) -> Iterable[Any]:
-    """Yield every annotation link of a namespace, page by page."""
-    offset = 0
-    while True:
-        page = list(conn.getAnnotationLinks(
-            object_type, ns=namespace, params=ParametersI().page(offset, ANNOTATION_PAGE_SIZE)))
-        yield from page
-        if len(page) < ANNOTATION_PAGE_SIZE:
-            return
-        offset += len(page)
-
-
 def _annotation_values(annotation: Any) -> Dict[str, str]:
     """Return the key-value pairs of a MapAnnotation as strings."""
     return {str(key): str(value) for key, value in annotation.getValue()}
@@ -255,7 +238,9 @@ def scan_storage_roots(storage_roots: Dict[str, Path]) -> StorageScan:
     live in the results folder of a group) count as references even when
     their OMERO object was deleted, like a stopped container that still pins
     its image. The walk never descends into a Zarr and never follows symbolic
-    links.
+    links. Each folder is walked once, under the most specific root that
+    contains it, as BIOMERO names locations: the import mount, for example,
+    is a root and the parent of every group root.
 
     Args:
         storage_roots (Dict[str, Path]): Managed storage roots by storage ID.
@@ -264,8 +249,8 @@ def scan_storage_roots(storage_roots: Dict[str, Path]) -> StorageScan:
         StorageScan: Promoted stores, result references and problems found.
     """
     scan = StorageScan()
-    for storage_id, root in sorted(storage_roots.items()):
-        root = Path(root).resolve()
+    roots = _distinct_roots(storage_roots)
+    for root, storage_id in sorted(roots.items(), key=lambda item: item[1]):
         if not root.is_dir():
             logger.warning(f"Managed storage root {storage_id} is not available at {root}; skipping it")
             continue
@@ -280,10 +265,22 @@ def scan_storage_roots(storage_roots: Dict[str, Path]) -> StorageScan:
                 continue
             subdirectories[:] = [
                 name for name in subdirectories
-                if _keep_walking(storage_id, root, current, name, scan)
+                if current / name not in roots and _keep_walking(storage_id, root, current, name, scan)
             ]
         logger.debug(f"Scanned {directories} folders in {storage_id}")
     return scan
+
+
+def _distinct_roots(storage_roots: Dict[str, Path]) -> Dict[Path, str]:
+    """Return one storage ID per resolved root folder.
+
+    When two IDs name the same folder, the group root wins, as when BIOMERO
+    locates a Zarr (``locate_managed_zarr`` in ``_SLURM_Image_Transfer.py``).
+    """
+    roots: Dict[Path, str] = {}
+    for storage_id, root in sorted(storage_roots.items(), key=lambda item: (item[0].startswith("group-"), item[0])):
+        roots[Path(root).resolve()] = storage_id
+    return roots
 
 
 def _keep_walking(storage_id: str, root: Path, parent: Path, name: str, scan: StorageScan) -> bool:
@@ -295,7 +292,8 @@ def _keep_walking(storage_id: str, root: Path, parent: Path, name: str, scan: St
     if ".zarr" not in name:
         return True
     if name.startswith(EVICTION_PREFIX):
-        logger.warning(f"Found {child}, left by an interrupted prune; rename it back to restore it or delete it")
+        logger.warning(f"Found {child}, left by an interrupted or failed prune; rename it back only if the "
+                       f"prune report says the store was left complete, otherwise delete it")
         scan.leftovers.append(str(child))
     elif parent.name == PROCESSED_DATA_FOLDER and CANONICAL_STORE_NAME.fullmatch(name):
         scan.promoted_paths[_normalize_locator(storage_id, child.relative_to(root).as_posix())] = child
@@ -332,7 +330,7 @@ def discover_canonical_records(conn: BlitzGateway) -> List[CanonicalRecord]:
     records = []
     for object_type, namespaces in CANONICAL_NAMESPACES.items():
         for namespace in namespaces:
-            for link in _annotation_links(conn, object_type, namespace):
+            for link in annotation_links(conn, object_type, namespace):
                 parent = link.getParent()
                 values = _annotation_values(link.getAnnotation())
                 locator = None
@@ -367,7 +365,7 @@ def discover_result_references(conn: BlitzGateway, storage_roots: Dict[str, Path
     """
     index = ReferenceIndex()
     for object_type in ("Image", "Plate"):
-        for link in _annotation_links(conn, object_type, SHALLOW_COLLECTION_NAMESPACE):
+        for link in annotation_links(conn, object_type, SHALLOW_COLLECTION_NAMESPACE):
             result = f"{object_type} {link.getParent().getId()}"
             values = _annotation_values(link.getAnnotation())
             if values.get("schema") == "1":
@@ -561,6 +559,9 @@ def classify_entries(entries: Dict[Locator, CanonicalEntry], scan: StorageScan,
         use (WorkflowUse): Recorded workflow inputs.
         existing (Set[ObjectKey]): Source objects that still exist.
     """
+    promoted = sum(1 for entry in entries.values() if entry.kind == KIND_PROMOTED)
+    logger.info(f"Measuring {promoted} promoted canonical stores")
+    measured = StoreSize(files=0, bytes=0)
     for entry in entries.values():
         entry.source_exists = entry.object_key in existing if entry.object_key else None
         entry.group_id = _group_of_storage_root(entry.locator[0])
@@ -578,9 +579,11 @@ def classify_entries(entries: Dict[Locator, CanonicalEntry], scan: StorageScan,
         )
         if entry.kind == KIND_PROMOTED:
             entry.size = measure_store(entry.path)
+            measured = StoreSize(measured.files + entry.size.files, measured.bytes + entry.size.bytes)
             entry.last_used = use.last_used_by_locator.get(entry.locator) or datetime.fromtimestamp(
                 entry.path.stat().st_mtime, timezone.utc)
         entry.state = _state_of(entry)
+    logger.info(f"Measured {promoted} promoted canonical stores: {measured.files} files, {format_bytes(measured.bytes)}")
 
 
 def _state_of(entry: CanonicalEntry) -> str:
@@ -704,9 +707,20 @@ def _prune_entry(conn: BlitzGateway, entry: CanonicalEntry, storage_roots: Dict[
     except OSError as exc:
         logger.warning(f"Keeping {entry.path}: it cannot be moved ({exc})")
         return f"kept: cannot be moved ({exc.strerror or exc})"
+    except CanonicalStoreDeletionFailed as exc:
+        logger.error(f"Removed the OMERO records of {entry.path}, but deleting the store stopped partway: {exc}")
+        return f"{OUTCOME_FAILED}: records removed, store partly deleted at {exc.leftover}; delete it by hand"
+    except CanonicalStoreMoveBackFailed as exc:
+        logger.error(f"Could not move {entry.path} back: {exc}")
+        return f"{OUTCOME_FAILED}: store left complete at {exc.leftover}; rename it back to {entry.path.name}"
+    except Exception as exc:
+        # evict moved the store back; an OMERO error while deleting the
+        # records must not stop the other removals or the final report.
+        logger.exception(f"Keeping {entry.path}: removal failed")
+        return f"kept: removal failed ({exc})"
     if not result.removed:
         return "kept: a workflow started using it"
-    return "removed"
+    return OUTCOME_REMOVED
 
 
 def _delete_records(conn: BlitzGateway, entry: CanonicalEntry) -> None:
@@ -760,14 +774,33 @@ def build_report(action: str, dry_run: bool, entries: Dict[Locator, CanonicalEnt
         "pruneRefusals": refusals,
         "totals": totals,
         "reclaimable": reclaimable,
+        "groups": _totals_per_group(entries),
         "removed": {
-            "count": sum(1 for entry in entries.values() if entry.outcome == "removed"),
-            "bytes": sum(entry.size.bytes for entry in entries.values() if entry.outcome == "removed"),
+            "count": sum(1 for entry in entries.values() if entry.outcome == OUTCOME_REMOVED),
+            "bytes": sum(entry.size.bytes for entry in entries.values() if entry.outcome == OUTCOME_REMOVED),
         },
+        "failed": [_store_item(entry) for entry in entries.values() if entry.outcome.startswith(OUTCOME_FAILED)],
         "leftovers": scan.leftovers,
         "unreadable": scan.unreadable + references.unreadable,
         "stores": [_store_item(entry) for entry in sorted(entries.values(), key=lambda item: item.locator)],
     }
+
+
+def _totals_per_group(entries: Dict[Locator, CanonicalEntry]) -> Dict[str, Dict[str, Any]]:
+    """Return count and size per state for each OMERO group ("none" outside group storage)."""
+    groups: Dict[str, Dict[str, Any]] = {}
+    for entry in entries.values():
+        group = groups.setdefault(str(entry.group_id) if entry.group_id is not None else "none", {
+            "totals": {state: {"count": 0, "bytes": 0} for state in STATES},
+            "reclaimable": {"count": 0, "bytes": 0},
+        })
+        size = entry.size.bytes if entry.size else 0
+        group["totals"][entry.state]["count"] += 1
+        group["totals"][entry.state]["bytes"] += size
+        if entry.removable:
+            group["reclaimable"]["count"] += 1
+            group["reclaimable"]["bytes"] += size
+    return groups
 
 
 def _store_item(entry: CanonicalEntry) -> Dict[str, Any]:
@@ -799,6 +832,11 @@ def log_usage_table(report: Dict[str, Any]) -> None:
         logger.info(f"{state:<12}{total['count']:>8}{format_bytes(total['bytes']):>12}")
     logger.info(f"{'reclaimable':<12}{report['reclaimable']['count']:>8}"
                 f"{format_bytes(report['reclaimable']['bytes']):>12}")
+    for group_id, group in sorted(report["groups"].items()):
+        stores = sum(total["count"] for total in group["totals"].values())
+        size = sum(total["bytes"] for total in group["totals"].values())
+        logger.info(f"Group {group_id}: {stores} stores, {format_bytes(size)}, reclaimable "
+                    f"{group['reclaimable']['count']} ({format_bytes(group['reclaimable']['bytes'])})")
 
 
 def write_report(directory: Path, report: Dict[str, Any]) -> Path:
@@ -807,7 +845,10 @@ def write_report(directory: Path, report: Dict[str, Any]) -> Path:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     path = directory / f"canonical-storage-{report['action'].lower()}-{stamp}-{uuid4().hex[:8]}.json"
     temporary = path.with_name(f".{path.name}.tmp")
-    temporary.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8")
+    # The report lists paths and object IDs of every group: only the worker
+    # user may read it.
+    with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as file:
+        file.write(json.dumps(report, indent=2, sort_keys=True))
     os.replace(temporary, path)
     return path
 
@@ -928,8 +969,12 @@ def summary_message(report: Dict[str, Any], report_path: Optional[Path]) -> str:
             removed = report["removed"]
             lines.append(f"Removed {removed['count']} of {reclaimable['count']} selected stores "
                          f"({format_bytes(removed['bytes'])}).")
+            if report["failed"]:
+                lines.append(f"{len(report['failed'])} removals failed partway; see the report.")
     else:
         lines.append(f"Reclaimable by Prune: {reclaimable['count']} stores ({format_bytes(reclaimable['bytes'])}).")
+        if report["pruneRefusals"]:
+            lines.append("Prune would be refused: " + "; ".join(report["pruneRefusals"]) + ".")
     if report["leftovers"]:
         lines.append(f"{len(report['leftovers'])} folders left by an interrupted prune; see the report.")
     lines.append(f"Report: {report_path}" if report_path else "Report file could not be written; see the log.")
