@@ -1,3 +1,8 @@
+# -*- coding: utf-8 -*-
+#
+# Copyright 2026 Torec Luik, Amsterdam UMC
+# Licensed under the GNU General Public License version 2; see LICENSE.
+#
 import ast
 import os
 from pathlib import Path
