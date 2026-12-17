@@ -59,6 +59,7 @@ from biomero.maintenance import metadata_refresh_statuses
 import logging
 import os
 import sys
+from typing import Dict, Tuple
 import pkg_resources
 
 # Version constant for easy version management
@@ -142,7 +143,7 @@ def format_metadata_maintenance_status(requests):
     return '\n'.join(lines)
 
 
-def describe_job_resources(job):
+def describe_job_resources(job: "JobResources") -> str:
     """One cell of the resources table: partition, gres and gpus.
 
     Args:
@@ -160,13 +161,15 @@ def describe_job_resources(job):
     return text
 
 
-def format_workflow_resources(resources, inject_gpu_flag):
+def format_workflow_resources(
+        resources: "Dict[str, Tuple[JobResources, JobResources]]",
+        inject_gpu_flag: bool) -> str:
     """Table of the configured Slurm resources of each workflow's runs.
 
     Args:
-        resources: Workflow name -> (CPU run, GPU run) as
-            ``biomero.cluster_load.JobResources``.
-        inject_gpu_flag: Whether a run's CPU/GPU choice is applied.
+        resources (Dict[str, Tuple[JobResources, JobResources]]): Workflow
+            name -> (CPU run, GPU run) as ``biomero.cluster_load.JobResources``.
+        inject_gpu_flag (bool): Whether a run's CPU/GPU choice is applied.
 
     Returns:
         str: One line per workflow, with a note line where a setting
@@ -185,7 +188,7 @@ def format_workflow_resources(resources, inject_gpu_flag):
     return "\n".join(lines)
 
 
-def workflow_resources_message(slurm_client):
+def workflow_resources_message(slurm_client: SlurmClient) -> str:
     """The resources report; a failure only loses this block of the check.
 
     Args:
@@ -195,11 +198,17 @@ def workflow_resources_message(slurm_client):
         str: The report, or a one-line notice when it cannot be resolved.
     """
     try:
-        return format_workflow_resources({
+        workflow_names = list(slurm_client.slurm_model_paths)
+        logger.debug(f"Resolving the resources of {len(workflow_names)} "
+                     "workflows")
+        resources_per_workflow = {
             name: (slurm_client.get_workflow_resources(name, False),
                    slurm_client.get_workflow_resources(name, True))
-            for name in slurm_client.slurm_model_paths},
-            slurm_client.inject_gpu_flag)
+            for name in workflow_names}
+        report = format_workflow_resources(
+            resources_per_workflow, slurm_client.inject_gpu_flag)
+        logger.debug(f"Workflow resources report:\n{report}")
+        return report
     except Exception:
         logger.exception("Could not resolve the workflow resources")
         return "Resources per workflow: unavailable; see activity log."
@@ -219,6 +228,7 @@ def runScript():
         - Converter tool availability
         - Data file inventory
         - Per-image array log and status location
+        - Configured Slurm resources of each workflow's CPU and GPU run
     
     Results are displayed to the user with concise per-image failure reasons.
     """
