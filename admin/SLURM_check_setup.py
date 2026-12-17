@@ -140,6 +140,16 @@ def format_metadata_maintenance_status(requests):
     return '\n'.join(lines)
 
 
+def describe_job_resources(job):
+    """One cell of the resources table: partition, gres and gpus."""
+    text = job.partition or "(scheduler default)"
+    if job.gres:
+        text += f" gres {job.gres}"
+    if job.gpus:
+        text += f" gpus {job.gpus}"
+    return text
+
+
 def format_workflow_resources(resources, inject_gpu_flag):
     """Table of the configured Slurm resources of each workflow's runs.
 
@@ -148,23 +158,30 @@ def format_workflow_resources(resources, inject_gpu_flag):
             ``biomero.cluster_load.JobResources``.
         inject_gpu_flag: Whether a run's CPU/GPU choice is applied.
     """
-    def describe(job):
-        text = job.partition or "(scheduler default)"
-        if job.gres:
-            text += f" gres {job.gres}"
-        if job.gpus:
-            text += f" gpus {job.gpus}"
-        return text
-
     lines = ["Resources per workflow, configured (CPU run | GPU run):"]
     for name, (cpu, gpu) in sorted(resources.items()):
-        lines.append(f"  {name}: {describe(cpu)} | {describe(gpu)}")
+        lines.append(f"  {name}: {describe_job_resources(cpu)} | "
+                     f"{describe_job_resources(gpu)}")
         if cpu.requests_gpu:
             lines.append("    ! CPU runs also request a GPU")
-        if not inject_gpu_flag:
-            lines.append("    ! per-run CPU/GPU choice does not change "
-                         "Slurm resources")
+    if not inject_gpu_flag:
+        lines.append("  ! per-run CPU/GPU choice does not change Slurm "
+                     "resources (inject_gpu_flag is off); each workflow "
+                     "follows its own default")
     return "\n".join(lines)
+
+
+def workflow_resources_message(slurm_client):
+    """The resources report; a failure only loses this block of the check."""
+    try:
+        return format_workflow_resources({
+            name: (slurm_client.get_workflow_resources(name, False),
+                   slurm_client.get_workflow_resources(name, True))
+            for name in slurm_client.slurm_model_paths},
+            slurm_client.inject_gpu_flag)
+    except Exception:
+        logger.exception("Could not resolve the workflow resources")
+        return "Resources per workflow: unavailable; see activity log."
 
 
 def runScript():
@@ -252,11 +269,7 @@ def runScript():
                 f"\n>> Per-image logs and structured status: "
                 f"{slurmClient.slurm_script_path}/image-pulls"
             )
-            message += "\n\n" + format_workflow_resources({
-                name: (slurmClient.get_workflow_resources(name, False),
-                       slurmClient.get_workflow_resources(name, True))
-                for name in slurmClient.slurm_model_paths},
-                slurmClient.inject_gpu_flag)
+            message += "\n\n" + workflow_resources_message(slurmClient)
             
             logger.info(message)
 
