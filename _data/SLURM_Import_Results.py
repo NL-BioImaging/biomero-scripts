@@ -144,6 +144,9 @@ logger = logging.getLogger(__name__)
 RESULTS_FOLDER = ".analyzed"
 RESULTS_RETRIEVED_MARKER = ".biomero-results-retrieved.json"
 RESULT_IMPORT_STATE = ".biomero-result-import.json"
+# A resumed extraction writes the members again that were written this close
+# to the newest one: their content may not have reached the storage.
+RESUME_REWRITE_WINDOW_SECONDS = 60
 IMPORT_POLL_TIMEOUT_SECONDS = 24 * 60 * 60
 IMPORT_POLL_INTERVAL_SECONDS = 5
 IMPORT_POLL_BACKOFF_AFTER_SECONDS = 60
@@ -2074,6 +2077,28 @@ def get_workflow_results_path(group_name: str, wf_id: Optional[str]) -> str:
     return results_path
 
 
+def list_result_attempt_folders(group_name: str, wf_id: UUID) -> List[os.DirEntry]:
+    """List the attempt folders of a workflow in ``.analyzed``, newest first.
+
+    Args:
+        group_name (str): Name of the OMERO group.
+        wf_id (UUID): Workflow ID.
+
+    Returns:
+        List[os.DirEntry]: One entry per ``<timestamp>`` folder; empty when the workflow has none.
+    """
+    base_path = get_importer_group_base_path(group_name)
+    workflow_path = os.path.join(
+        base_path, RESULTS_FOLDER, str(wf_id)) if base_path else None
+    if not workflow_path or not os.path.isdir(workflow_path):
+        return []
+    return sorted(
+        (entry for entry in os.scandir(workflow_path) if entry.is_dir()),
+        key=lambda entry: entry.name,
+        reverse=True,
+    )
+
+
 def find_existing_result_storage(
     group_name: str,
     wf_id: UUID,
@@ -2085,21 +2110,7 @@ def find_existing_result_storage(
     fails, the ``.analyzed`` copy must be reusable without retransferring the
     same Slurm output or requiring its temporary remote job log.
     """
-    base_path = get_importer_group_base_path(group_name)
-    workflow_path = os.path.join(
-        base_path, RESULTS_FOLDER, str(wf_id)) if base_path else None
-    if not workflow_path or not os.path.isdir(workflow_path):
-        return None, None
-
-    candidates = sorted(
-        (
-            entry for entry in os.scandir(workflow_path)
-            if entry.is_dir()
-        ),
-        key=lambda entry: entry.name,
-        reverse=True,
-    )
-    for candidate in candidates:
+    for candidate in list_result_attempt_folders(group_name, wf_id):
         marker_valid = has_result_retrieval_marker(
             candidate.path, wf_id, slurm_job_id)
         legacy_archive_valid = (
@@ -2176,6 +2187,122 @@ def extracted_results_match_archive(
         return False
 
 
+def find_unfinished_result_attempt(
+    group_name: str,
+    wf_id: UUID,
+    slurm_job_id: str,
+) -> Optional[str]:
+    """Find the newest attempt folder that holds this job's archive but no retrieval marker.
+
+    Only a folder with a readable archive of this job qualifies. A cut-off
+    copy fails ``validate_result_archive`` (a ZIP's member list is at its
+    end), so it is skipped and never deleted.
+
+    Args:
+        group_name (str): Name of the OMERO group.
+        wf_id (UUID): Workflow ID.
+        slurm_job_id (str): Slurm job ID.
+
+    Returns:
+        Optional[str]: Path of the unfinished attempt folder, or None.
+    """
+    for candidate in list_result_attempt_folders(group_name, wf_id):
+        if has_result_retrieval_marker(candidate.path, wf_id, slurm_job_id):
+            continue
+        archive_path = os.path.join(candidate.path, f"{slurm_job_id}_out.zip")
+        if not os.path.isfile(archive_path):
+            logger.debug(f"Not resuming {candidate.path}: no archive of job {slurm_job_id}")
+            continue
+        try:
+            validate_result_archive(archive_path)
+        except RuntimeError as e:
+            logger.info(f"Not resuming {candidate.path}: archive is not usable: {e}")
+            continue
+        return candidate.path
+    return None
+
+
+def extract_missing_result_members(
+    target_path: str,
+    archive_path: str,
+    rewrite_window_seconds: int = RESUME_REWRITE_WINDOW_SECONDS,
+) -> Tuple[int, int]:
+    """Extract the members of the archive that an interrupted extraction did not finish.
+
+    A member that exists with its archived size is skipped, unless it was
+    written within ``rewrite_window_seconds`` of the newest member, because
+    its content may not have reached the storage. Every other member is
+    extracted with ``ZipFile.extract``, which checks its CRC and never
+    creates symlinks or paths outside ``target_path``.
+
+    Args:
+        target_path (str): Attempt folder that holds the archive.
+        archive_path (str): Path of the zip in ``target_path``.
+        rewrite_window_seconds (int): Members written this close to the newest one are extracted again.
+
+    Returns:
+        Tuple[int, int]: Number of members skipped and number extracted.
+
+    Raises:
+        RuntimeError: If a member fails the CRC check or cannot be written.
+    """
+    with zipfile.ZipFile(archive_path, "r") as zip_file:
+        members = [member for member in zip_file.infolist() if not member.is_dir()]
+        written_at = {}
+        for member in members:
+            target = os.path.join(target_path, *PurePosixPath(member.filename).parts)
+            if os.path.isfile(target) and os.path.getsize(target) == member.file_size:
+                written_at[member.filename] = os.path.getmtime(target)
+        rewrite_from = max(written_at.values(), default=0) - rewrite_window_seconds
+        skipped = 0
+        for member in members:
+            if written_at.get(member.filename, rewrite_from) < rewrite_from:
+                skipped += 1
+                continue
+            zip_file.extract(member, target_path)
+    return skipped, len(members) - skipped
+
+
+def resume_result_extraction(
+    group_name: str,
+    wf_id: UUID,
+    slurm_job_id: str,
+) -> Optional[str]:
+    """Complete the extraction in an unfinished attempt folder of this job.
+
+    The caller holds the finalize lock of this workflow and job, so no other
+    process writes to the folder. The retrieval marker is written only when
+    every member is present.
+
+    Args:
+        group_name (str): Name of the OMERO group.
+        wf_id (UUID): Workflow ID.
+        slurm_job_id (str): Slurm job ID.
+
+    Returns:
+        Optional[str]: The completed results folder, or None when there is nothing to resume.
+
+    Raises:
+        RuntimeError: If the extraction fails; the folder stays for the next retry.
+    """
+    attempt_path = find_unfinished_result_attempt(group_name, wf_id, slurm_job_id)
+    if not attempt_path:
+        logger.debug(f"No unfinished result attempt to resume for job {slurm_job_id}")
+        return None
+    archive_path = os.path.join(attempt_path, f"{slurm_job_id}_out.zip")
+    logger.info(f"Resuming extraction of the result archive in {attempt_path}")
+    try:
+        skipped, extracted = extract_missing_result_members(attempt_path, archive_path)
+        logger.info(
+            f"Resumed extraction finished in {attempt_path}: {skipped} files skipped, "
+            f"{extracted} files extracted")
+        marker_path = write_result_retrieval_marker(attempt_path, wf_id, slurm_job_id)
+        logger.info(f"Recorded completed result retrieval marker: {marker_path}")
+    except Exception as e:
+        raise RuntimeError(f"Failed to resume extraction in {attempt_path}: {e}") from e
+    return attempt_path
+
+
 def write_result_retrieval_marker(
     storage_path: str,
     wf_id: UUID,
@@ -2211,6 +2338,7 @@ def extract_or_reuse_slurm_results(
     message: str,
     permanent_storage_path: Optional[str],
     omero_conn=None,
+    resume_enabled: bool = False,
 ) -> Tuple[Optional[str], str, Optional[str], str, str]:
     """Reuse durable staged results or perform the initial Slurm retrieval."""
     if permanent_storage_path:
@@ -2234,6 +2362,7 @@ def extract_or_reuse_slurm_results(
         wf_id,
         message,
         omero_conn=omero_conn,
+        resume_enabled=resume_enabled,
     )
 
 
@@ -2245,6 +2374,7 @@ def extract_slurm_results_zip(
     wf_id: UUID,
     message: str,
     omero_conn=None,
+    resume_enabled: bool = False,
 ) -> Tuple[str, str, str, str, str]:
     """Retrieve the SLURM results zip into permanent storage and extract it there.
 
@@ -2261,6 +2391,9 @@ def extract_slurm_results_zip(
         wf_id: Workflow ID.
         message: Message to be returned in the tuple.
         omero_conn: Workflow connection kept alive while remote shallowing runs.
+        resume_enabled: Whether the caller holds the finalize lock, so an
+            unfinished attempt folder of this job can be completed instead of
+            retrieving the archive again.
 
     Returns:
         slurm_data_path, permanent_storage_path, archive_path, filename, message
@@ -2293,6 +2426,16 @@ def extract_slurm_results_zip(
         else:
             logger.warning(f"Could not resolve absolute path for '{slurm_data_path}', proceeding with relative path")
 
+    filename = f"{slurm_job_id}_out"
+    if resume_enabled:
+        resumed_path = resume_result_extraction(group_name, wf_id, slurm_job_id)
+        if resumed_path:
+            message += f"\nALL results extracted in permanent storage: {resumed_path}"
+            return (slurm_data_path, resumed_path,
+                    os.path.join(resumed_path, f"{filename}.zip"), filename, message)
+    else:
+        logger.debug("Not looking for an unfinished result attempt: no finalize lock")
+
     # Poll SLURM until data/out contains files (NFS flush lag after job COMPLETED)
     out_dir = f"{slurm_data_path}/data/out"
     poll_interval = 15  # seconds
@@ -2324,7 +2467,6 @@ def extract_slurm_results_zip(
 
     # Archive-format extension point: shallowing is independent of ZIP.
     # Create and copy zip archive from SLURM
-    filename = f"{slurm_job_id}_out"
     logger.info("Creating and copying data archive from SLURM...")
     logger.info(f"Zipping data from {slurm_data_path} as {filename}")
 
@@ -5710,7 +5852,8 @@ def runScript() -> None:
             try:
                 slurm_data_path, permanent_storage_path, _, filename, message = extract_or_reuse_slurm_results(
                     slurmClient, slurm_job_id, local_tmp_storage, group_name,
-                    wf_id, message, permanent_storage_path, omero_conn=conn)
+                    wf_id, message, permanent_storage_path, omero_conn=conn,
+                    resume_enabled=result_recovery)
                 message += f"\nSuccessfully extracted SLURM results: {permanent_storage_path}"
                 logger.info(
                     f"SLURM results extracted and available: {permanent_storage_path}")
