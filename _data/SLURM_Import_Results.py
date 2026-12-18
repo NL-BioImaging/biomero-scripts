@@ -88,6 +88,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import time
@@ -2244,15 +2245,23 @@ def extract_missing_result_members(
         Tuple[int, int]: Number of members skipped and number extracted.
 
     Raises:
-        RuntimeError: If a member fails the CRC check or cannot be written.
+        zipfile.BadZipFile: If an extracted member fails the CRC check.
+        OSError: If a member cannot be written.
     """
     with zipfile.ZipFile(archive_path, "r") as zip_file:
-        members = [member for member in zip_file.infolist() if not member.is_dir()]
+        members = zip_file.infolist()
         written_at = {}
         for member in members:
-            target = os.path.join(target_path, *PurePosixPath(member.filename).parts)
-            if os.path.isfile(target) and os.path.getsize(target) == member.file_size:
-                written_at[member.filename] = os.path.getmtime(target)
+            member_path = PurePosixPath(member.filename)
+            if member.is_dir() or member_path.is_absolute() or ".." in member_path.parts:
+                # Directories are cheap to recreate; extract() sanitises unsafe names itself.
+                continue
+            try:
+                target_stat = os.stat(os.path.join(target_path, *member_path.parts))
+            except OSError:
+                continue
+            if stat.S_ISREG(target_stat.st_mode) and target_stat.st_size == member.file_size:
+                written_at[member.filename] = target_stat.st_mtime
         rewrite_from = max(written_at.values(), default=0) - rewrite_window_seconds
         skipped = 0
         for member in members:
@@ -2280,10 +2289,11 @@ def resume_result_extraction(
         slurm_job_id (str): Slurm job ID.
 
     Returns:
-        Optional[str]: The completed results folder, or None when there is nothing to resume.
+        Optional[str]: The completed results folder, or None when there is nothing to resume
+            or its archive is corrupt (the retrieval then starts a new attempt).
 
     Raises:
-        RuntimeError: If the extraction fails; the folder stays for the next retry.
+        RuntimeError: If the folder cannot be written; it stays for the next retry.
     """
     attempt_path = find_unfinished_result_attempt(group_name, wf_id, slurm_job_id)
     if not attempt_path:
@@ -2298,6 +2308,10 @@ def resume_result_extraction(
             f"{extracted} files extracted")
         marker_path = write_result_retrieval_marker(attempt_path, wf_id, slurm_job_id)
         logger.info(f"Recorded completed result retrieval marker: {marker_path}")
+    except zipfile.BadZipFile as e:
+        # A retry would fail on the same archive forever: leave the folder alone and start a new attempt.
+        logger.warning(f"Not resuming {attempt_path}: its archive failed the check ({e}); starting a new attempt")
+        return None
     except Exception as e:
         raise RuntimeError(f"Failed to resume extraction in {attempt_path}: {e}") from e
     return attempt_path
