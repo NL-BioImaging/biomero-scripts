@@ -28,6 +28,8 @@ def load_find_existing_result_storage(base_path):
         "extracted_results_match_archive",
         "find_existing_result_storage",
         "has_result_retrieval_marker",
+        # Only sources that share the folder listing with the resume lookup have it.
+        "list_result_attempt_folders",
     }
     # Module constants the functions read; RESULTS_FOLDER is only defined by
     # source that has the result folder constant.
