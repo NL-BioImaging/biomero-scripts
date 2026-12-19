@@ -70,10 +70,10 @@ import datetime
 import inspect
 from biomero import SlurmClient, constants, ssh_recovery
 from biomero.detached import detached_mode_enabled
-from eventsourcing.application import AggregateNotFoundError
 from biomero.eventsourcing import (Task, WorkflowCancelled,
                                    WorkflowInterrupted, WorkflowTracker,
                                    is_launcher_task)
+from eventsourcing.application import AggregateNotFoundError
 from biomero.metadata_views import WF_FILE_PARAMS_PREFIX, WF_PARAMS_PREFIX
 from biomero.slurm_client import REQUEUEABLE_JOB_STATES, SlurmJob
 from dataclasses import dataclass
@@ -1097,7 +1097,7 @@ def runScript() -> None:
             omscripts.String(constants.conversion.PARENT_WORKFLOW_ID,
                              optional=True,
                              grouping="99",
-                             description="Set by the batched workflow script that starts this run; leave empty.")
+                             description="Set by the batched workflow script; leave empty.")
 
         ]
         # Generate script parameters for all our workflows
@@ -1618,7 +1618,8 @@ def read_parent_workflow_id(client: Any, slurmClient: SlurmClient,
         user (int): OMERO user ID of the caller.
 
     Returns:
-        Optional[UUID]: The parent workflow ID, or None when none was given.
+        Optional[UUID]: The parent workflow ID, or None when none was given
+            or workflow tracking is disabled.
 
     Raises:
         ValueError: When the ID is not a workflow of the caller. One message
@@ -1627,6 +1628,9 @@ def read_parent_workflow_id(client: Any, slurmClient: SlurmClient,
     given = unwrap(client.getInput(constants.conversion.PARENT_WORKFLOW_ID))
     if not given:
         logger.debug("No parent workflow given; running standalone")
+        return None
+    if not slurmClient.track_workflows:
+        logger.debug("Workflow tracking is disabled; ignoring the parent workflow")
         return None
     try:
         parent_wf_id = UUID(str(given))
@@ -1719,7 +1723,7 @@ def execute_workflow_pipeline(client: Any,
         WorkflowInterrupted: When ``stop_check`` stops the run.
     """
     pipeline = PipelineRun(client, conn, slurmClient, wf_id, stop_check,
-                            parent_wf_id)
+                           parent_wf_id)
     try:
         return run_pipeline_stages(
             pipeline, workflows, selected_output,
