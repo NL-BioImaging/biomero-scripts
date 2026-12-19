@@ -27,6 +27,10 @@ requires_automatic_recovery = pytest.mark.skipif(
     "def probe_result_recovery_storage(" not in SCRIPT.read_text(encoding="utf-8"),
     reason="selected source predates automatic recovery",
 )
+requires_image_skip = pytest.mark.skipif(
+    "other_outputs_requested" not in SCRIPT.read_text(encoding="utf-8"),
+    reason="selected source predates skipping the image import without images",
+)
 requires_lock_fallback = pytest.mark.skipif(
     "def result_import_recovery(" not in SCRIPT.read_text(encoding="utf-8"),
     reason="selected source predates unsupported-lock fallback",
@@ -49,7 +53,7 @@ def load_functions():
         "probe_result_recovery_storage", "ResultRecoveryUnsupported",
         "_write_result_import_json", "_sync_result_import_directory",
         "_sync_result_import_fd",
-        "_process_importer_workflow_locked",
+        "_process_importer_workflow_locked", "_skip_import_without_images",
     }
     tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
     body = [node for node in tree.body
@@ -85,7 +89,9 @@ def flow(tmp_path, monkeypatch):
     }
     client = SimpleNamespace(getInput=lambda name: values.get(name))
     destination = SimpleNamespace(getId=lambda: 42)
-    conn = SimpleNamespace(getObject=Mock(return_value=destination))
+    conn = SimpleNamespace(
+        getObject=Mock(return_value=destination), getObjects=Mock(return_value=[]),
+        getUpdateService=Mock())
     slurm = SimpleNamespace(remote_shallow_zarr=False)
     submissions = []
     stored_orders = {}
@@ -100,9 +106,11 @@ def flow(tmp_path, monkeypatch):
         create_upload_order=submit,
         get_existing_import_order=lambda order_id: stored_orders.get(order_id),
         find_previous_result_import_orders=lambda *_: [],
+        find_supported_image_paths=lambda _: [str(tmp_path / "result.zarr")],
         wait_for_import_completion=Mock(return_value=(True, "1/1 imported", [])),
         add_metadata_to_imported_images=Mock(return_value="metadata complete"),
         rename_label_images_in_omero=Mock(return_value=""),
+        rename_files_in_importer_storage=Mock(return_value=("", {})),
     )
 
     def run(**kwargs):
@@ -450,3 +458,106 @@ def test_conflicting_committed_order_is_not_replaced(flow):
     with pytest.raises(RuntimeError, match="conflict"):
         flow.run()
     assert len(flow.submissions) == 1
+
+
+def without_images(flow):
+    flow.namespace["find_supported_image_paths"] = lambda _: []
+
+
+def assert_no_side_effects(flow):
+    assert not flow.submissions
+    assert not (flow.directory / ".biomero-result-import.json").exists()
+    flow.conn.getUpdateService.assert_not_called()
+    flow.namespace["rename_files_in_importer_storage"].assert_not_called()
+
+
+@pytest.fixture
+def screen_or_dataset(flow, request):
+    flow.values["OUTPUT_ATTACH_NEW_DATASET_RENAME"] = True
+    if request.param == "Screen":
+        flow.values.update(
+            OUTPUT_ATTACH_NEW_DATASET=False, OUTPUT_ATTACH_NEW_SCREEN=True,
+            OUTPUT_ATTACH_NEW_SCREEN_NAME="Results")
+    flow.values.pop("OUTPUT_ATTACH_NEW_DATASET_ID")
+    return flow
+
+
+@requires_image_skip
+@pytest.mark.parametrize("screen_or_dataset", ["Dataset", "Screen"], indirect=True)
+def test_results_without_images_skip_the_import_when_other_outputs_are_requested(
+    screen_or_dataset,
+):
+    flow = screen_or_dataset
+    without_images(flow)
+    message, rename_map, destination = flow.run(other_outputs_requested=True)
+    assert "No image results found" in message
+    assert rename_map == {}
+    assert destination is None
+    assert_no_side_effects(flow)
+    flow.namespace["wait_for_import_completion"].assert_not_called()
+
+
+@requires_image_skip
+@pytest.mark.parametrize("screen_or_dataset", ["Dataset", "Screen"], indirect=True)
+def test_results_without_images_fail_cleanly_when_the_import_was_the_only_output(
+    screen_or_dataset,
+):
+    flow = screen_or_dataset
+    without_images(flow)
+    with pytest.raises(RuntimeError, match="No image results found"):
+        flow.run(other_outputs_requested=False)
+    with pytest.raises(RuntimeError, match="No image results found"):
+        flow.run()
+    assert_no_side_effects(flow)
+
+
+@requires_image_skip
+@pytest.mark.parametrize("other_outputs", [True, False])
+def test_results_with_images_are_still_imported(flow, other_outputs):
+    message, _, destination = flow.run(other_outputs_requested=other_outputs)
+    assert len(flow.submissions) == 1
+    assert destination is not None
+    assert "No image results found" not in message
+
+
+@requires_image_skip
+def test_saved_recovery_record_wins_over_the_image_check(flow):
+    flow.run()
+    without_images(flow)
+    flow.run(other_outputs_requested=True)
+    assert len(flow.submissions) == 1
+
+
+@requires_image_skip
+def test_previous_orders_win_over_the_image_check(flow):
+    without_images(flow)
+    flow.namespace["find_previous_result_import_orders"] = lambda *_: ["old-order"]
+    with pytest.raises(RuntimeError, match="old-order"):
+        flow.run(other_outputs_requested=True)
+    assert not flow.submissions
+
+
+@requires_image_skip
+def test_results_without_images_skip_the_import_on_unsupported_recovery_storage(flow):
+    without_images(flow)
+    _, _, destination = flow.run(recovery=False, other_outputs_requested=True)
+    assert destination is None
+    assert_no_side_effects(flow)
+    with pytest.raises(RuntimeError, match="No image results found"):
+        flow.run(recovery=False)
+
+
+@requires_image_skip
+def test_run_script_requests_other_outputs_from_the_table_file_and_attachment_switches():
+    tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
+    run_script = next(node for node in tree.body
+                      if isinstance(node, ast.FunctionDef) and node.name == "runScript")
+    calls = [node for node in ast.walk(run_script)
+             if isinstance(node, ast.Call)
+             and getattr(node.func, "id", None) == "process_importer_workflow"]
+    assert len(calls) == 1
+    keyword = next(kw for kw in calls[0].keywords if kw.arg == "other_outputs_requested")
+    switches = {node.id for node in ast.walk(keyword.value)
+                if isinstance(node, ast.Name) and node.id != "bool"}
+    assert switches == {
+        "process_csv_tables", "process_file_outputs", "process_attachments"}
