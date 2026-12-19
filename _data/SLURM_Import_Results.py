@@ -4291,6 +4291,18 @@ def ensure_result_import_orders(orders, *, allow_submit=True):
         logger.info("Resuming existing import order %s", order["UUID"])
 
 
+def _skip_import_without_images(permanent_storage_path, other_outputs_requested):
+    """Skip the image import for results without images, or fail when it was the only output."""
+    logger.warning("No image files found in %s", permanent_storage_path)
+    if not other_outputs_requested:
+        raise RuntimeError(
+            "No image results found to import and no other output was "
+            "requested; results preserved")
+    message = ("\nNo image results found; nothing was imported into the "
+               "selected destination. The other requested outputs are processed.")
+    return message, {}, None
+
+
 def process_importer_workflow(*args, **kwargs):
     results_path = kwargs.get("permanent_storage_path")
     if results_path is None:
@@ -4315,6 +4327,7 @@ def _process_importer_workflow_locked(
     canonical_inputs=None,
     provenance_targets=None,
     recovery=True,
+    other_outputs_requested=False,
 ) -> Tuple[str, Dict[str, str], Optional[Any]]:
     """Process dataset or screen image imports via biomero-importer from comprehensive permanent storage.
 
@@ -4331,10 +4344,14 @@ def _process_importer_workflow_locked(
         username: Username for upload orders.
         permanent_storage_path: Path to permanent storage location.
         wf_id: Workflow ID for metadata. Defaults to None.
-        task_id: Task ID for workflow tracking. Defaults to None.        
+        task_id: Task ID for workflow tracking. Defaults to None.
+        other_outputs_requested: Whether tables, file outputs or attachments
+            were also requested. Results without images then skip the image
+            import instead of failing.
 
     Returns:
-        Tuple of status message, rename map, and importer destination object.
+        Tuple of status message, rename map, and importer destination object
+        (None when the image import was skipped).
     """
     message = ""
     og_name_map: Dict[str, str] = {}
@@ -4368,6 +4385,9 @@ def _process_importer_workflow_locked(
                     "These staged results already have importer orders but no "
                     "recovery record. Review existing registrations before retrying: "
                     + ", ".join(previous))
+        if not find_supported_image_paths(permanent_storage_path):
+            return _skip_import_without_images(permanent_storage_path, other_outputs_requested)
+        if recovery:
             # A crash during renaming or OMERO destination creation is ambiguous.
             # Preserve that fact instead of repeating those side effects blindly.
             write_result_import_state(permanent_storage_path, {
@@ -5871,7 +5891,10 @@ def runScript() -> None:
                     input_images=input_images, roi_pairs=roi_pairs,
                     canonical_inputs=canonical_input_manifest,
                     provenance_targets=provenance_targets,
-                    recovery=result_recovery)
+                    recovery=result_recovery,
+                    other_outputs_requested=bool(
+                        process_csv_tables or process_file_outputs
+                        or process_attachments))
                 message += importer_message
 
             if unwrap(client.getInput(constants.results.OUTPUT_CREATE_ROIS)):
