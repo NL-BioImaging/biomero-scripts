@@ -646,6 +646,8 @@ def runScript() -> None:
             task_ids = {}
             logger.info(
                 f"Submitting {len(remaining_batches)} batch jobs at {datetime.datetime.now()}")
+            # The batches read the parent's cancel through this ID
+            inputs[constants.conversion.PARENT_WORKFLOW_ID] = rstring(str(wf_id))
             for i, batch in remaining_batches.items():
                 inputs[constants.transfer.IDS] = rlist([rlong(x)
                                                         # override ids
@@ -678,129 +680,17 @@ def runScript() -> None:
             # :: 3. Track all the batch jobs ::
             # --------------------------------------------
             ''')
-            finished = []
-            # Check if any tasks failed by tracking failure status
-            wf_failed = False
-            try:
-                # 4. Poll results
-                current_batch_being_processed = None
-                while remaining_batches:
-                    # loop the remaining processes
-                    for i, batch in remaining_batches.items():
-                        current_batch_being_processed = i
-                        task_id = task_ids[i]
-                        process = processes[i]
-                        try:
-                            return_code = process.poll()
-                            logger.debug(
-                                f"Process {process} polled: {return_code}")
-                        except Exception as poll_e:
-                            logger.error(
-                                f"Error polling process for batch {i}: {poll_e}")
-                            raise
-
-                        try:
-                            # TODO don't
-                            slurmClient.workflowTracker.update_task_status(
-                                task_id,
-                                f"{return_code}")
-                        except Exception as status_e:
-                            logger.error(
-                                f"Error updating task status for batch {i}, task {task_id}: {status_e}")
-                            raise
-
-                        if return_code:  # None if not finished
-                            try:
-                                results = process.getResults(
-                                    0)  # 0 ms; RtypeDict
-                                if constants.results.MESSAGE_OUTPUT in results:
-                                    result_msg = results[
-                                        constants.results.MESSAGE_OUTPUT
-                                    ].getValue()
-                                    logger.info(result_msg)
-                                    UI_messages['Message'].extend(
-                                        [f">> Batch {i}: ",
-                                         result_msg])
-
-                                annotation_key = constants.results.FILE_ANNOTATION_OUTPUT
-                                if annotation_key in results:
-                                    UI_messages['File_Annotation'].append(
-                                        results[annotation_key].getValue())
-                            except Exception as results_e:
-                                logger.error(
-                                    f"Error getting results for batch {i}: {results_e}")
-                                raise
-
-                            finished.append(i)
-                            if return_code.getValue() == 0:
-                                msg = f"Batch {i} - [{remaining_batches[i]}] finished."
-                                logger.info(
-                                    msg)
-                                UI_messages['Message'].extend(
-                                    [msg])
-                                try:
-                                    slurmClient.workflowTracker.complete_task(
-                                        task_id, result_msg + msg)
-                                except Exception as complete_e:
-                                    logger.error(
-                                        f"Error completing task {task_id} for batch {i}: {complete_e}")
-                                    raise
-
-                                # Add batch supervisor metadata for this completed batch
-                                try:
-                                    add_batch_supervisor_metadata_for_batch(
-                                        conn, slurmClient, wf_id, i, batch, len(batch_ids_list), inputs, effective_type)
-                                except Exception as e:
-                                    logger.warning(
-                                        f"Failed to add batch supervisor metadata for batch {i}: {e}")
-                            else:
-                                msg = f"Batch {i} - [{remaining_batches[i]}] failed!"
-                                logger.info(
-                                    msg)
-                                UI_messages['Message'].extend(
-                                    [msg])
-                                try:
-                                    slurmClient.workflowTracker.fail_task(
-                                        task_id, "Batch failed")
-                                except Exception as fail_e:
-                                    logger.error(
-                                        f"Error failing task {task_id} for batch {i}: {fail_e}")
-                                    raise
-                                wf_failed = True
-                        else:
-                            pass
-
-                    # clear out our tracking list, to end while loop at some point
-                    for i in finished:
-                        del remaining_batches[i]
-                    finished = []
-                    # wait for 10 seconds before checking again
-                    conn.keepAlive()  # keep connection alive w/ omero/ice
-                    timesleep.sleep(10)
-            except Exception as e:
-                logger.error(
-                    f"Exception in batch monitoring loop for batch {current_batch_being_processed}: {e!r}",
-                    exc_info=True)
-                # Mark the workflow as failed due to monitoring exception
-                wf_failed = True
-                # Re-raise the exception to ensure it's not silently ignored
-                raise
-            finally:
-                logger.info('''
-                # ====================================
-                # :: Finished all batches ::
-                # ====================================
-                ''')
-                for proc in processes.values():
-                    proc.close(False)  # stop the scripts
+            failure_reason = await_batches(
+                conn, slurmClient, wf_id, processes, task_ids,
+                remaining_batches, batch_ids_list, inputs, effective_type,
+                UI_messages)
 
             # 7. Script output
             client.setOutput(constants.results.MESSAGE_OUTPUT,
                              rstring("\n".join(UI_messages['Message'])))
 
-            if wf_failed:
-                slurmClient.workflowTracker.fail_workflow(
-                    wf_id, "One or more workflow batches failed")
+            if failure_reason:
+                slurmClient.workflowTracker.fail_workflow(wf_id, failure_reason)
             else:
                 slurmClient.workflowTracker.complete_workflow(wf_id)
 
@@ -814,6 +704,177 @@ def chunk(lst, n):
     """Yield successive n-sized chunks from lst."""
     it = iter(lst)
     return iter(lambda: tuple(islice(it, n)), ())
+
+
+def await_batches(conn, slurmClient, wf_id, processes, task_ids,
+                  remaining_batches, batch_ids_list, inputs, effective_type,
+                  UI_messages):
+    """Wait for the batch scripts to end, recording each batch on its task.
+
+    When a cancel was requested for the parent workflow, the batches stop by
+    themselves (each batch's own run reads the parent's cancel); every batch
+    that ends after the parent saw the cancel is recorded as cancelled.
+
+    Args:
+        conn: OMERO BlitzGateway connection, kept alive while waiting
+        slurmClient: SlurmClient for accessing workflow tracking
+        wf_id: UUID of the batched (parent) workflow
+        processes: Dict of batch index to its running OMERO script process
+        task_ids: Dict of batch index to its task ID
+        remaining_batches: Dict of batch index to its object IDs; emptied as
+            batches end
+        batch_ids_list: All batches, for the count in the outcome
+        inputs: Script inputs shared by the batches
+        effective_type: Data type the batches work on
+        UI_messages: Dict with the 'Message' and 'File_Annotation' lists for
+            the script output; extended in place
+
+    Returns:
+        Optional[str]: Why the parent workflow must fail, or None when every
+            batch completed.
+    """
+    finished = []
+    # Check if any tasks failed by tracking failure status
+    wf_failed = False
+    cancel_seen = False
+    cancelled_batches = 0
+    not_completed_batches = 0
+    try:
+        # 4. Poll results
+        current_batch_being_processed = None
+        while remaining_batches:
+            # loop the remaining processes
+            for i, batch in remaining_batches.items():
+                current_batch_being_processed = i
+                task_id = task_ids[i]
+                process = processes[i]
+                try:
+                    return_code = process.poll()
+                    logger.debug(
+                        f"Process {process} polled: {return_code}")
+                except Exception as poll_e:
+                    logger.error(
+                        f"Error polling process for batch {i}: {poll_e}")
+                    raise
+
+                try:
+                    # TODO don't
+                    slurmClient.workflowTracker.update_task_status(
+                        task_id,
+                        f"{return_code}")
+                except Exception as status_e:
+                    logger.error(
+                        f"Error updating task status for batch {i}, task {task_id}: {status_e}")
+                    raise
+
+                if return_code:  # None if not finished
+                    try:
+                        results = process.getResults(
+                            0)  # 0 ms; RtypeDict
+                        if constants.results.MESSAGE_OUTPUT in results:
+                            result_msg = results[
+                                constants.results.MESSAGE_OUTPUT
+                            ].getValue()
+                            logger.info(result_msg)
+                            UI_messages['Message'].extend(
+                                [f">> Batch {i}: ",
+                                 result_msg])
+
+                        annotation_key = constants.results.FILE_ANNOTATION_OUTPUT
+                        if annotation_key in results:
+                            UI_messages['File_Annotation'].append(
+                                results[annotation_key].getValue())
+                    except Exception as results_e:
+                        logger.error(
+                            f"Error getting results for batch {i}: {results_e}")
+                        raise
+
+                    finished.append(i)
+                    if cancel_seen:
+                        # The parent's cancel reached the batch: its own run stops
+                        # and cancels its Slurm jobs. The parent cannot see the
+                        # batch's own outcome, so a batch that still completed
+                        # is counted as cancelled too; its own run shows the truth.
+                        msg = f"Batch {i} - [{remaining_batches[i]}] cancelled."
+                        logger.info(msg)
+                        UI_messages['Message'].extend([msg])
+                        slurmClient.workflowTracker.fail_task(
+                            task_id, "Batch cancelled.")
+                        cancelled_batches += 1
+                        not_completed_batches += 1
+                    elif return_code.getValue() == 0:
+                        msg = f"Batch {i} - [{remaining_batches[i]}] finished."
+                        logger.info(
+                            msg)
+                        UI_messages['Message'].extend(
+                            [msg])
+                        try:
+                            slurmClient.workflowTracker.complete_task(
+                                task_id, result_msg + msg)
+                        except Exception as complete_e:
+                            logger.error(
+                                f"Error completing task {task_id} for batch {i}: {complete_e}")
+                            raise
+
+                        # Add batch supervisor metadata for this completed batch
+                        try:
+                            add_batch_supervisor_metadata_for_batch(
+                                conn, slurmClient, wf_id, i, batch, len(batch_ids_list), inputs, effective_type)
+                        except Exception as e:
+                            logger.warning(
+                                f"Failed to add batch supervisor metadata for batch {i}: {e}")
+                    else:
+                        msg = f"Batch {i} - [{remaining_batches[i]}] failed!"
+                        logger.info(
+                            msg)
+                        UI_messages['Message'].extend(
+                            [msg])
+                        try:
+                            slurmClient.workflowTracker.fail_task(
+                                task_id, "Batch failed")
+                        except Exception as fail_e:
+                            logger.error(
+                                f"Error failing task {task_id} for batch {i}: {fail_e}")
+                            raise
+                        wf_failed = True
+                        not_completed_batches += 1
+                else:
+                    pass
+
+            # clear out our tracking list, to end while loop at some point
+            for i in finished:
+                del remaining_batches[i]
+            finished = []
+            if (not cancel_seen and
+                    slurmClient.workflowTracker.is_workflow_cancel_requested(wf_id)):
+                cancel_seen = True
+                logger.info(
+                    f"Cancel requested for workflow {wf_id}: "
+                    f"{len(remaining_batches)} batches still running stop at their next step")
+            # wait for 10 seconds before checking again
+            conn.keepAlive()  # keep connection alive w/ omero/ice
+            timesleep.sleep(10)
+    except Exception as e:
+        logger.error(
+            f"Exception in batch monitoring loop for batch {current_batch_being_processed}: {e!r}",
+            exc_info=True)
+        # Mark the workflow as failed due to monitoring exception
+        wf_failed = True
+        # Re-raise the exception to ensure it's not silently ignored
+        raise
+    finally:
+        logger.info('''
+        # ====================================
+        # :: Finished all batches ::
+        # ====================================
+        ''')
+        for proc in processes.values():
+            proc.close(False)  # stop the scripts
+
+    if cancelled_batches:
+        return (f"Cancelled: {not_completed_batches} of {len(batch_ids_list)} "
+                f"batches ended without completing")
+    return "One or more workflow batches failed" if wf_failed else None
 
 
 def add_batch_supervisor_metadata_for_batch(conn, slurmClient, supervisor_wf_id, batch_index, batch_ids, total_batches, base_inputs, effective_type=None):

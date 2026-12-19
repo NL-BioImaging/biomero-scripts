@@ -77,8 +77,7 @@ def request_cancel(tracker: WorkflowTracker,
                 f"{workflow_id}: {reason}")
     return (f"Cancel requested for workflow {workflow_id}. It stops at its "
             f"next step and shows as Cancelled, or, on older BIOMERO "
-            f"versions, as Failed with this reason. (Batched "
-            f"workflows that run inline, not detached, do not honour cancel.)")
+            f"versions, as Failed with this reason.")
 
 
 def runScript() -> None:
