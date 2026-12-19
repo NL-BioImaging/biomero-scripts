@@ -27,7 +27,7 @@ if 'read_batch_status' not in BATCHED.read_text(encoding='utf-8'):
 
 from biomero.database import WorkflowProgressView  # noqa: E402
 
-WORKFLOW_UUID = biomero_constants.results.WORKFLOW_UUID
+WORKFLOW_UUID = biomero_constants.results.WORKFLOW_UUID_OUTPUT
 
 
 class ReportingBatch(Batch):
@@ -124,12 +124,13 @@ def test_runscript_reports_its_workflow_only_as_a_batch():
               and ast.unparse(n.func).endswith('initiate_workflow')]
     reports = [n for n in ast.walk(runscript) if isinstance(n, ast.Call)
                and ast.unparse(n.func) == 'client.setOutput'
-               and ast.unparse(n.args[0]) == 'constants.results.WORKFLOW_UUID']
+               and ast.unparse(n.args[0]) == 'constants.results.WORKFLOW_UUID_OUTPUT']
     report, = reports
     guard, = [n for n in ast.walk(runscript) if isinstance(n, ast.If)
               and report in ast.walk(n)]
     assert ast.unparse(guard.test) == 'parent_wf_id'
     assert report.lineno > start.lineno
+    assert ast.unparse(report.args[1]) == 'rstring(str(wf_id))'
 
 
 def status_reader(track_workflows=True, engine=EngineManager):
@@ -169,10 +170,10 @@ def test_malformed_or_unknown_workflow_is_unknown(given):
 
 
 def test_status_is_not_read_when_tracking_is_disabled():
-    reader = status_reader(
-        track_workflows=False,
-        engine=SimpleNamespace(get_session=Mock(side_effect=AssertionError)))
+    engine = SimpleNamespace(get_session=Mock())
+    reader = status_reader(track_workflows=False, engine=engine)
     assert reader(record_status('DONE')) is None
+    engine.get_session.assert_not_called()
 
 
 def test_failing_read_is_unknown_and_not_raised():
