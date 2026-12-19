@@ -26,7 +26,8 @@ TREE = ast.parse(SOURCE.read_text(encoding='utf-8'))
 NODE_NAMES = {
     'WorkflowResume', 'ResumeDecision', 'load_task_history', 'task_completed',
     'slurm_job_failed', 'results_imported', 'decide_workflow_resume',
-    'cancel_workflow_run', 'register_detached_launcher',
+    'cancel_workflow_run', 'read_ended_job_states', 'close_cancelled_task',
+    'register_detached_launcher',
     'execute_workflow_pipeline', 'run_pipeline_stages', 'export_data_stage',
     'convert_data_stage', 'submit_workflow_jobs', 'monitor_slurm_jobs',
     'exportImageToSLURM', 'convertDataOnSLURM', 'ensure_tracking_uuid',
@@ -70,11 +71,15 @@ from biomero.slurm_client import (  # noqa: E402
 
 WORKFLOW = 'analysis'
 
+# The cancel is spread over these functions of the source.
+CANCEL_FUNCTIONS = {'cancel_workflow_run', 'close_cancelled_task',
+                    'read_ended_job_states'}
+
 # Recording CANCELLED on the tasks a cancelled run closes (biomero-scripts#170)
 # needs both a source that does it and a core that has the status.
 SOURCE_RECORDS_CANCELLED = any(
     isinstance(node, ast.Attribute) and node.attr == 'CANCELLED'
-    for function in NODES if function.name == 'cancel_workflow_run'
+    for function in NODES if function.name in CANCEL_FUNCTIONS
     for node in ast.walk(function))
 CORE_HAS_CANCELLED = hasattr(biomero_constants.workflow_status, 'CANCELLED')
 # A source that records CANCELLED cannot run its cancel path on a core
@@ -351,6 +356,155 @@ def test_jobs_scancel_did_not_accept_keep_their_last_status(
     assert tracker.repository.get(running).failed
     assert tracker.repository.get(transfer).status == (
         biomero_constants.workflow_status.CANCELLED)
+
+
+# A job can end between two polls, so the abort finds scancel refusing a job
+# that Slurm already finished (biomero-scripts#177): the run records what
+# Slurm says about it instead of "cancel it manually".
+SOURCE_READS_ENDED_JOBS = any(
+    isinstance(node, ast.Attribute) and node.attr == 'check_job_status'
+    for function in NODES if function.name in CANCEL_FUNCTIONS
+    for node in ast.walk(function))
+reads_ended_jobs = pytest.mark.skipif(
+    not (SOURCE_READS_ENDED_JOBS and CORE_HAS_CANCELLED),
+    reason='needs a source that asks Slurm for the state of jobs scancel '
+           'refused, and a core with workflow_status.CANCELLED')
+SCANCEL_REFUSED = SimpleNamespace(ok=False, stderr='Invalid job id specified')
+
+
+def abort_with_states(tracker, workflow_id, tasks, states=None, scancel=None,
+                      check=None):
+    """Abort the workflow; Slurm refuses the cancel and reports ``states``."""
+    scancel = scancel or Mock(return_value=SCANCEL_REFUSED)
+    check = check or Mock(return_value=(states or {}, SimpleNamespace(ok=True)))
+    slurm = SimpleNamespace(
+        workflowTracker=tracker, cancel_slurm_jobs=scancel,
+        check_job_status=check,
+        get_workflow_tasks=lambda wf: history_of(tracker, wf))
+    message = runner_namespace()['cancel_workflow_run'](
+        slurm, workflow_id, 'Cancelled: asked', '')
+    return message, check
+
+
+@reads_ended_jobs
+def test_job_completed_before_the_abort_completes_its_step(
+        tracker, workflow_id):
+    task = add_task(tracker, workflow_id, WORKFLOW, [42], 'RUNNING')
+
+    message, _ = abort_with_states(tracker, workflow_id, [task],
+                                   {42: 'COMPLETED'})
+
+    recorded = tracker.repository.get(task)
+    assert recorded.status == 'COMPLETED'
+    assert recorded.completed and not recorded.failed
+    assert task_topics(tracker, task)[-2:] == ['StatusUpdated', 'TaskCompleted']
+    assert message.startswith('Cancelled: asked')
+    assert 'Slurm job 42 had already ended (COMPLETED)' in message
+    assert 'results were not imported' in message
+    assert 'cancel them manually' not in message
+    assert last_event(tracker, workflow_id) == 'WorkflowFailed'
+
+
+@reads_ended_jobs
+@pytest.mark.parametrize('state', ['CANCELLED', 'CANCELLED+',
+                                   'CANCELLED by 1000'])
+def test_job_cancelled_before_the_abort_is_recorded_as_cancelled(
+        tracker, workflow_id, state):
+    task = add_task(tracker, workflow_id, WORKFLOW, [42], 'RUNNING')
+
+    message, _ = abort_with_states(tracker, workflow_id, [task], {42: state})
+
+    recorded = tracker.repository.get(task)
+    assert recorded.status == biomero_constants.workflow_status.CANCELLED
+    assert recorded.failed
+    assert 'cancel them manually' not in message
+
+
+@reads_ended_jobs
+@pytest.mark.parametrize('state', ['FAILED', 'TIMEOUT', 'OUT_OF_MEMORY'])
+def test_job_that_failed_before_the_abort_keeps_its_slurm_state(
+        tracker, workflow_id, state):
+    task = add_task(tracker, workflow_id, WORKFLOW, [42], 'RUNNING')
+
+    message, _ = abort_with_states(tracker, workflow_id, [task], {42: state})
+
+    recorded = tracker.repository.get(task)
+    assert recorded.status == state
+    assert recorded.failed
+    assert f'Slurm job 42 had already ended ({state})' in message
+    assert 'cancel them manually' not in message
+
+
+@reads_ended_jobs
+@pytest.mark.parametrize('states', [
+    {42: 'RUNNING'}, {42: 'PENDING'}, {}, {43: 'COMPLETED'}])
+def test_job_not_known_to_have_ended_keeps_its_last_status(
+        tracker, workflow_id, states):
+    task = add_task(tracker, workflow_id, WORKFLOW, [42], 'RUNNING')
+
+    message, _ = abort_with_states(tracker, workflow_id, [task], states)
+
+    assert tracker.repository.get(task).status == 'RUNNING'
+    assert tracker.repository.get(task).failed
+    assert 'Slurm jobs [42] could not be cancelled; cancel them manually' \
+        in message
+
+
+@reads_ended_jobs
+def test_unreadable_job_state_keeps_the_last_status(tracker, workflow_id):
+    task = add_task(tracker, workflow_id, WORKFLOW, [42], 'RUNNING')
+
+    message, check = abort_with_states(
+        tracker, workflow_id, [task],
+        check=Mock(side_effect=RuntimeError('ssh down')))
+
+    check.assert_called_once_with([42])
+    assert tracker.repository.get(task).status == 'RUNNING'
+    assert 'cancel them manually' in message
+
+
+@reads_ended_jobs
+def test_only_the_job_still_running_is_named_to_cancel_by_hand(
+        tracker, workflow_id):
+    ended = add_task(tracker, workflow_id, WORKFLOW, [42], 'RUNNING')
+    running = add_task(tracker, workflow_id, 'second', [43], 'RUNNING')
+
+    message, _ = abort_with_states(tracker, workflow_id, [ended, running],
+                                   {42: 'COMPLETED', 43: 'RUNNING'})
+
+    assert tracker.repository.get(ended).status == 'COMPLETED'
+    assert tracker.repository.get(running).status == 'RUNNING'
+    assert 'Slurm jobs [43] could not be cancelled' in message
+    assert '[42' not in message
+
+
+@reads_ended_jobs
+@pytest.mark.parametrize('states, status', [
+    ({41: 'COMPLETED', 42: 'CANCELLED'},
+     biomero_constants.workflow_status.CANCELLED),
+    ({41: 'CANCELLED', 42: 'COMPLETED'}, 'COMPLETED')])
+def test_task_with_several_jobs_follows_its_latest_job(
+        tracker, workflow_id, states, status):
+    task = add_task(tracker, workflow_id, WORKFLOW, [41, 42], 'RUNNING')
+
+    abort_with_states(tracker, workflow_id, [task], states)
+
+    assert tracker.repository.get(task).status == status
+
+
+@reads_ended_jobs
+@pytest.mark.parametrize('scancel', [
+    Mock(return_value=SimpleNamespace(ok=True)),
+    Mock(return_value=None),
+    Mock(side_effect=RuntimeError('ssh down'))])
+def test_state_is_only_read_after_scancel_answered_not_ok(
+        tracker, workflow_id, scancel):
+    task = add_task(tracker, workflow_id, WORKFLOW, [42], 'RUNNING')
+
+    _, check = abort_with_states(tracker, workflow_id, [task],
+                                 {42: 'COMPLETED'}, scancel=scancel)
+
+    check.assert_not_called()
 
 
 def test_run_cancelled_before_any_task_records_no_task_status(
