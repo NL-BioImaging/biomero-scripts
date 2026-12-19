@@ -480,8 +480,7 @@ def test_only_the_job_still_running_is_named_to_cancel_by_hand(
 
 @reads_ended_jobs
 @pytest.mark.parametrize('states, status', [
-    ({41: 'COMPLETED', 42: 'CANCELLED'},
-     biomero_constants.workflow_status.CANCELLED),
+    ({41: 'COMPLETED', 42: 'CANCELLED'}, 'CANCELLED'),
     ({41: 'CANCELLED', 42: 'COMPLETED'}, 'COMPLETED')])
 def test_task_with_several_jobs_follows_its_latest_job(
         tracker, workflow_id, states, status):
