@@ -782,14 +782,15 @@ def await_batches(conn, slurmClient, wf_id, processes, task_ids,
 
                 if return_code:  # None if not finished
                     batch_status = None
+                    result_msg = ""
                     try:
                         results = process.getResults(
                             0)  # 0 ms; RtypeDict
                         if (return_code.getValue() == 0 and
-                                constants.results.WORKFLOW_UUID in results):
+                                constants.results.WORKFLOW_UUID_OUTPUT in results):
                             batch_status = read_batch_status(
                                 slurmClient, results[
-                                    constants.results.WORKFLOW_UUID].getValue())
+                                    constants.results.WORKFLOW_UUID_OUTPUT].getValue())
                         if constants.results.MESSAGE_OUTPUT in results:
                             result_msg = results[
                                 constants.results.MESSAGE_OUTPUT
@@ -812,6 +813,8 @@ def await_batches(conn, slurmClient, wf_id, processes, task_ids,
                     if batch_status is None:
                         # Outcome unknown: the return code decides, and a batch
                         # that ended after the cancel is not trusted to be done
+                        logger.info(f"Batch {i}: workflow outcome unknown; "
+                                    f"judging it by return code {return_code.getValue()}")
                         batch_completed = (return_code.getValue() == 0
                                            and not cancel_seen)
                     else:
