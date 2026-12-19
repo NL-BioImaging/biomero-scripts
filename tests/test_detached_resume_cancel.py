@@ -127,8 +127,7 @@ def runner_namespace(**overrides):
         logger=logging.getLogger('runner'), unwrap=lambda value: value,
         SlurmClient=SlurmClient, SlurmJob=SlurmJob, UUID=UUID,
         REQUEUEABLE_JOB_STATES=REQUEUEABLE_JOB_STATES,
-        Optional=Optional,
-        Enum=Enum, dataclass=dataclass,
+        Optional=Optional, Enum=Enum, dataclass=dataclass,
         WorkflowCancelled=eventsourcing.WorkflowCancelled,
         is_launcher_task=eventsourcing.is_launcher_task,
         rbool=lambda value: value, rstring=lambda value: value,
@@ -477,6 +476,20 @@ def test_only_the_job_still_running_is_named_to_cancel_by_hand(
     assert tracker.repository.get(running).status == 'RUNNING'
     assert 'Slurm jobs [43] could not be cancelled' in message
     assert '[42' not in message
+
+
+@reads_ended_jobs
+@pytest.mark.parametrize('states, status', [
+    ({41: 'COMPLETED', 42: 'CANCELLED'},
+     biomero_constants.workflow_status.CANCELLED),
+    ({41: 'CANCELLED', 42: 'COMPLETED'}, 'COMPLETED')])
+def test_task_with_several_jobs_follows_its_latest_job(
+        tracker, workflow_id, states, status):
+    task = add_task(tracker, workflow_id, WORKFLOW, [41, 42], 'RUNNING')
+
+    abort_with_states(tracker, workflow_id, [task], states)
+
+    assert tracker.repository.get(task).status == status
 
 
 @reads_ended_jobs
