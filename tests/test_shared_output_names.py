@@ -134,9 +134,9 @@ requires_core_constants = pytest.mark.skipif(
 EXPECTED_OUTPUT_USES = {
     "__workflows/SLURM_Run_Workflow.py": {
         "CANONICAL_INPUTS_OUTPUT": 5, "FILE_ANNOTATION_OUTPUT": 3,
-        "RESULTS_PATH_OUTPUT": 3, "URL_OUTPUT": 4, "WORKFLOW_UUID_OUTPUT": 1},
+        "RESULTS_PATH_OUTPUT": 3, "URL_OUTPUT": 4},
     "__workflows/SLURM_Run_Workflow_Batched.py": {
-        "FILE_ANNOTATION_OUTPUT": 1, "WORKFLOW_UUID_OUTPUT": 2},
+        "FILE_ANNOTATION_OUTPUT": 1},
     "_data/SLURM_Get_Results.py": {
         "FILE_ANNOTATION_OUTPUT": 2, "URL_OUTPUT": 1},
     "_data/SLURM_Get_Update.py": {
@@ -148,6 +148,30 @@ EXPECTED_OUTPUT_USES = {
     "_data/_SLURM_Image_Transfer.py": {
         "CANONICAL_INPUTS_OUTPUT": 1, "FILE_ANNOTATION_OUTPUT": 1},
 }
+
+
+def reads_batch_workflow_status():
+    """Tell whether the batched runner reads each batch's own workflow status.
+
+    The sources that do (biomero-scripts#166) also name the batch workflow
+    through ``WORKFLOW_UUID_OUTPUT`` in the runner and the batched parent;
+    master and the pull requests before it do not.
+    """
+    batched = SOURCE_ROOT / "__workflows" / "SLURM_Run_Workflow_Batched.py"
+    return "read_batch_status" in batched.read_text(encoding="utf-8")
+
+
+def expected_output_uses(script):
+    """Return the expected output constants of a script in this source."""
+    expected = dict(EXPECTED_OUTPUT_USES.get(script, {}))
+    if reads_batch_workflow_status():
+        if script == "__workflows/SLURM_Run_Workflow.py":
+            expected["WORKFLOW_UUID_OUTPUT"] = 1
+        elif script == "__workflows/SLURM_Run_Workflow_Batched.py":
+            expected["WORKFLOW_UUID_OUTPUT"] = 2
+    return expected
+
+
 # Outputs only one script sets and no other script reads: module constants of
 # that script, not core names.
 SCRIPT_LOCAL_OUTPUTS = {"JOB_LOG_OUTPUT", "CONVERSION_LOG_OUTPUT"}
@@ -229,7 +253,7 @@ def test_each_script_names_its_outputs_as_expected(path):
     uses = Counter(name for name in results_constants_used(
         path.read_text(encoding="utf-8"))
         if name.endswith("_OUTPUT") and name != "MESSAGE_OUTPUT")
-    assert dict(uses) == EXPECTED_OUTPUT_USES.get(relative(path), {}), (
+    assert dict(uses) == expected_output_uses(relative(path)), (
         f"{path.name}: the core output constants it uses changed; if that is "
         f"intended, update EXPECTED_OUTPUT_USES")
 
