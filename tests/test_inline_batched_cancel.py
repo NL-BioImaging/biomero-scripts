@@ -106,7 +106,7 @@ def test_child_without_a_parent_never_reads_one(tracker, workflow_id):
 
 # --------------------------- the parent ID input --------------------------- #
 
-def parent_id_reader(tracker):
+def parent_id_reader(tracker, track_workflows=True):
     node, = source_nodes(SOURCE, {'read_parent_workflow_id'})
     namespace = dict(
         constants=biomero_constants, logger=logging.getLogger('runner'),
@@ -115,6 +115,7 @@ def parent_id_reader(tracker):
     exec(compile(ast.Module(body=[node], type_ignores=[]), str(SOURCE),
                  'exec'), namespace)
     slurm = SimpleNamespace(
+        track_workflows=track_workflows,
         get_workflow=lambda given: tracker.repository.get(UUID(str(given))))
     return lambda given, user=USER: namespace['read_parent_workflow_id'](
         SimpleNamespace(getInput=lambda name: given), slurm, user)
@@ -126,6 +127,23 @@ def test_parent_id_of_the_callers_workflow_is_read(tracker, parent_id):
 
 def test_empty_parent_id_means_no_parent(tracker):
     assert parent_id_reader(tracker)('') is None
+
+
+def test_parent_id_is_ignored_when_tracking_is_disabled(tracker, parent_id):
+    # the no-op tracker has no repository to look the parent up in
+    assert parent_id_reader(tracker, track_workflows=False)(
+        str(parent_id)) is None
+
+
+def test_runscript_passes_the_parent_id_to_the_pipeline():
+    runscript, = source_nodes(SOURCE, {'runScript'})
+    source = ast.unparse(runscript)
+    assert 'parent_wf_id = read_parent_workflow_id(client, slurmClient, user)' in source
+    pipeline_call, = [n for n in ast.walk(runscript)
+                      if isinstance(n, ast.Call)
+                      and ast.unparse(n.func) == 'execute_workflow_pipeline']
+    assert 'parent_wf_id=parent_wf_id' in [ast.unparse(k)
+                                           for k in pipeline_call.keywords]
 
 
 def test_other_users_unknown_and_malformed_ids_give_the_same_error(
@@ -181,6 +199,12 @@ def wait_for_batches(tracker, parent_id, batches, on_sleep=lambda: None):
     return reason, task_ids, messages['Message']
 
 
+def cancel_request(tracker, parent_id):
+    def cancel():
+        tracker.request_workflow_cancel(parent_id, 'asked')
+    return cancel
+
+
 def task_failures(tracker, task_ids):
     outcomes = {}
     for i, task_id in task_ids.items():
@@ -191,7 +215,7 @@ def task_failures(tracker, task_ids):
 
 def test_batches_ending_after_the_cancel_are_cancelled_and_fail_the_parent(
         tracker, parent_id):
-    cancel = lambda: tracker.request_workflow_cancel(parent_id, 'asked')
+    cancel = cancel_request(tracker, parent_id)
     reason, task_ids, messages = wait_for_batches(
         tracker, parent_id, {0: Batch(2), 1: Batch(2, code=1)}, cancel)
 
@@ -203,7 +227,7 @@ def test_batches_ending_after_the_cancel_are_cancelled_and_fail_the_parent(
 
 def test_batch_that_ended_before_the_cancel_still_completes(tracker,
                                                             parent_id):
-    cancel = lambda: tracker.request_workflow_cancel(parent_id, 'asked')
+    cancel = cancel_request(tracker, parent_id)
     reason, task_ids, _ = wait_for_batches(
         tracker, parent_id, {0: Batch(1), 1: Batch(2)}, cancel)
 
@@ -212,9 +236,18 @@ def test_batch_that_ended_before_the_cancel_still_completes(tracker,
                                                 1: 'Batch cancelled.'}
 
 
+def test_batch_that_failed_before_the_cancel_counts_as_not_completed(
+        tracker, parent_id):
+    reason, _, _ = wait_for_batches(
+        tracker, parent_id, {0: Batch(1, code=1), 1: Batch(2)},
+        cancel_request(tracker, parent_id))
+
+    assert reason == 'Cancelled: 2 of 2 batches ended without completing'
+
+
 def test_cancel_after_every_batch_ended_leaves_the_parent_complete(
         tracker, parent_id):
-    cancel_late = lambda: tracker.request_workflow_cancel(parent_id, 'late')
+    cancel_late = cancel_request(tracker, parent_id)
     reason, _, _ = wait_for_batches(
         tracker, parent_id, {0: Batch(1), 1: Batch(1)}, cancel_late)
 
