@@ -279,6 +279,50 @@ def test_cancelled_run_cancels_jobs_closes_every_open_task_and_fails_the_workflo
               tracker.recorder.select_events(workflow_id)]
     assert topics[-1] == 'WorkflowFailed'
     assert message == 'Exported. Cancelled: asked'
+    cancelled = biomero_constants.workflow_status.CANCELLED
+    assert tracker.repository.get(running).status == cancelled
+    assert tracker.repository.get(transfer).status == cancelled
+    assert tracker.repository.get(finished).status == 'COMPLETED'
+    assert tracker.repository.get(launcher).status != cancelled
+    assert task_topics(tracker, running)[-2:] == ['StatusUpdated', 'TaskFailed']
+
+
+def task_topics(tracker, task_id):
+    return [e.topic.rsplit('.', 1)[-1]
+            for e in tracker.recorder.select_events(task_id)]
+
+
+@pytest.mark.parametrize('scancel', [
+    Mock(side_effect=RuntimeError('ssh down')),
+    Mock(return_value=SimpleNamespace(ok=False, stderr='denied'))])
+def test_jobs_scancel_did_not_accept_keep_their_last_status(
+        tracker, workflow_id, scancel):
+    running = add_task(tracker, workflow_id, WORKFLOW, [42], 'RUNNING')
+    transfer = add_task(tracker, workflow_id, EXPORT)  # no job to cancel
+    slurm = SimpleNamespace(
+        workflowTracker=tracker, cancel_slurm_jobs=scancel,
+        get_workflow_tasks=lambda wf: history_of(tracker, wf))
+
+    runner_namespace()['cancel_workflow_run'](
+        slurm, workflow_id, 'Cancelled: asked', '')
+
+    assert tracker.repository.get(running).status == 'RUNNING'
+    assert tracker.repository.get(running).failed
+    assert tracker.repository.get(transfer).status == (
+        biomero_constants.workflow_status.CANCELLED)
+
+
+def test_run_cancelled_before_any_task_records_no_task_status(
+        tracker, workflow_id):
+    slurm = SimpleNamespace(
+        workflowTracker=tracker, cancel_slurm_jobs=Mock(return_value=None),
+        get_workflow_tasks=lambda wf: [])
+
+    runner_namespace()['cancel_workflow_run'](
+        slurm, workflow_id, 'Cancelled: asked', '')
+
+    assert 'StatusUpdated' not in task_topics(tracker, workflow_id)
+    assert last_event(tracker, workflow_id) == 'WorkflowFailed'
 
 
 def budgeted_poll(budget=5):
