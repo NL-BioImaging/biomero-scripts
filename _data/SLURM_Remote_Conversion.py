@@ -56,7 +56,7 @@ CONV_OPTIONS_TARGET = ['tiff', 'zarr']
 CONVERSION_LOG_OUTPUT = "Conversion_Log"
 
 # Version constant for easy version management
-VERSION = "2.10.0b1"
+VERSION = "2.10.0b2"
 
 
 def resolve_log_fallback_target(client, conn):

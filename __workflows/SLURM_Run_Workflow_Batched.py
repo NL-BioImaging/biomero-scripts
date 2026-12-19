@@ -77,7 +77,7 @@ OUTPUT_OPTIONS = [constants.workflow.OUTPUT_RENAME,
                   constants.workflow.OUTPUT_CREATE_ROIS]
 
 # Version constant for easy version management
-VERSION = "2.10.0b1"
+VERSION = "2.10.0b2"
 # Ping interval of the OMERO session keepalive; stays well below OMERO's
 # default 10-minute session timeout.
 SCRIPT_CLIENT_KEEPALIVE_SECONDS = 60
