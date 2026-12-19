@@ -743,6 +743,14 @@ def await_batches(conn, slurmClient, wf_id, processes, task_ids,
         # 4. Poll results
         current_batch_being_processed = None
         while remaining_batches:
+            # Read the cancel before polling, so a batch that ends because of it
+            # in this round is counted as cancelled
+            if (not cancel_seen and
+                    slurmClient.workflowTracker.is_workflow_cancel_requested(wf_id)):
+                cancel_seen = True
+                logger.info(
+                    f"Cancel requested for workflow {wf_id}: "
+                    f"{len(remaining_batches)} batches still running stop at their next step")
             # loop the remaining processes
             for i, batch in remaining_batches.items():
                 current_batch_being_processed = i
@@ -845,12 +853,6 @@ def await_batches(conn, slurmClient, wf_id, processes, task_ids,
             for i in finished:
                 del remaining_batches[i]
             finished = []
-            if (not cancel_seen and
-                    slurmClient.workflowTracker.is_workflow_cancel_requested(wf_id)):
-                cancel_seen = True
-                logger.info(
-                    f"Cancel requested for workflow {wf_id}: "
-                    f"{len(remaining_batches)} batches still running stop at their next step")
             # wait for 10 seconds before checking again
             conn.keepAlive()  # keep connection alive w/ omero/ice
             timesleep.sleep(10)
