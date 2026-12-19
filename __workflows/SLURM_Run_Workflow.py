@@ -1584,6 +1584,8 @@ def close_cancelled_task(tracker: Any, task: Task, jobs_cancelled: bool,
     if ended_state and SlurmJob.state_name(ended_state) == "COMPLETED":
         # The job finished before the cancel: its step is done, but the
         # results of a cancelled run are not imported.
+        logger.info(f"Task {task.id} is done: its Slurm job {job_ids[-1]} "
+                    f"completed before the cancel")
         tracker.update_task_status(task.id, ended_state)
         tracker.complete_task(task.id, f"Job {job_ids[-1]} is COMPLETED.")
         return
@@ -1593,6 +1595,8 @@ def close_cancelled_task(tracker: Any, task: Task, jobs_cancelled: bool,
         tracker.update_task_status(
             task.id, constants.workflow_status.CANCELLED)
     elif ended_state:
+        logger.info(f"Task {task.id} records Slurm job {job_ids[-1]} as "
+                    f"{ended_state}: it ended before the cancel")
         tracker.update_task_status(
             task.id,
             constants.workflow_status.CANCELLED
