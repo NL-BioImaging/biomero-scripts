@@ -70,6 +70,24 @@ from biomero.slurm_client import (  # noqa: E402
 
 WORKFLOW = 'analysis'
 
+# Recording CANCELLED on the tasks a cancelled run closes (biomero-scripts#170)
+# needs both a source that does it and a core that has the status.
+SOURCE_RECORDS_CANCELLED = any(
+    isinstance(node, ast.Attribute) and node.attr == 'CANCELLED'
+    for function in NODES if function.name == 'cancel_workflow_run'
+    for node in ast.walk(function))
+CORE_HAS_CANCELLED = hasattr(biomero_constants.workflow_status, 'CANCELLED')
+# A source that records CANCELLED cannot run its cancel path on a core
+# without the status: those tests skip instead of failing in the source.
+needs_core_cancelled = pytest.mark.skipif(
+    SOURCE_RECORDS_CANCELLED and not CORE_HAS_CANCELLED,
+    reason='the source records workflow_status.CANCELLED, which this core '
+           'does not have')
+records_cancelled = pytest.mark.skipif(
+    not (SOURCE_RECORDS_CANCELLED and CORE_HAS_CANCELLED),
+    reason='needs a source that records CANCELLED on cancelled tasks and a '
+           'core with workflow_status.CANCELLED')
+
 
 def eventsourcing_uuid(value):
     return value if isinstance(value, UUID) else UUID(str(value))
@@ -254,6 +272,7 @@ def test_import_that_did_not_finish_does_not_count(tracker, workflow_id):
 
 # ------------------------------ cancellation ------------------------------ #
 
+@needs_core_cancelled
 def test_cancelled_run_cancels_jobs_closes_every_open_task_and_fails_the_workflow(
         tracker, workflow_id):
     launcher = tracker.add_launcher_task(
@@ -279,6 +298,25 @@ def test_cancelled_run_cancels_jobs_closes_every_open_task_and_fails_the_workflo
               tracker.recorder.select_events(workflow_id)]
     assert topics[-1] == 'WorkflowFailed'
     assert message == 'Exported. Cancelled: asked'
+
+
+@records_cancelled
+def test_cancelled_run_records_cancelled_on_the_tasks_it_closes(
+        tracker, workflow_id):
+    launcher = tracker.add_launcher_task(
+        workflow_id, biomero_constants.RUN_WF_SCRIPT, 'v1', [], {})
+    transfer = add_task(tracker, workflow_id, EXPORT)  # started, no job
+    running = add_task(tracker, workflow_id, WORKFLOW, [42], 'RUNNING')
+    finished = add_task(tracker, workflow_id, WORKFLOW, [43], 'COMPLETED',
+                        outcome='completed')
+    slurm = SimpleNamespace(
+        workflowTracker=tracker, cancel_slurm_jobs=Mock(),
+        get_workflow_tasks=lambda wf: history_of(tracker, wf))
+
+    message = runner_namespace()['cancel_workflow_run'](
+        slurm, workflow_id, 'Cancelled: asked', 'Exported. ')
+
+    assert message == 'Exported. Cancelled: asked'
     cancelled = biomero_constants.workflow_status.CANCELLED
     assert tracker.repository.get(running).status == cancelled
     assert tracker.repository.get(transfer).status == cancelled
@@ -293,6 +331,7 @@ def task_topics(tracker, task_id):
             for e in tracker.recorder.select_events(task_id)]
 
 
+@records_cancelled
 @pytest.mark.parametrize('scancel', [
     Mock(side_effect=RuntimeError('ssh down')),
     Mock(return_value=SimpleNamespace(ok=False, stderr='denied'))])
@@ -392,6 +431,7 @@ def test_run_cancelled_before_it_starts_does_no_work(tracker, workflow_id):
                 'WorkflowFailed')
 
 
+@needs_core_cancelled
 def test_run_cancelled_while_its_job_runs_cancels_the_job(tracker, workflow_id):
     """The cancel request arrives during a poll; the next poll stops the run."""
     names, slurm, _, _, import_results = pipeline_namespace(tracker)
@@ -628,6 +668,7 @@ def run_real_stages(names, tracker, workflow_id, client, conn, slurm):
         '0.4', zipfile='input-folder')
 
 
+@needs_core_cancelled
 @pytest.mark.parametrize('stage', ['export', 'convert'])
 def test_cancel_inside_a_stage_script_ends_in_a_consistent_failed_state(
         tracker, workflow_id, stage):
@@ -646,6 +687,7 @@ def test_cancel_inside_a_stage_script_ends_in_a_consistent_failed_state(
     assert last_event(tracker, workflow_id) == 'WorkflowFailed'
 
 
+@needs_core_cancelled
 def test_cancel_inside_the_import_ends_in_a_consistent_failed_state(
         tracker, workflow_id):
     client, conn, slurm = stage_setup(tracker, workflow_id)
@@ -676,6 +718,7 @@ def test_cancel_inside_the_import_ends_in_a_consistent_failed_state(
     slurm.cancel_slurm_jobs.assert_called_once_with([])  # already completed
 
 
+@needs_core_cancelled
 @pytest.mark.parametrize('stage', ['export', 'convert'])
 def test_claim_lost_inside_a_stage_leaves_the_workflow_and_tasks_alone(
         tracker, workflow_id, stage):
