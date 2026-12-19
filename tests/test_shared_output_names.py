@@ -134,9 +134,9 @@ requires_core_constants = pytest.mark.skipif(
 EXPECTED_OUTPUT_USES = {
     "__workflows/SLURM_Run_Workflow.py": {
         "CANONICAL_INPUTS_OUTPUT": 5, "FILE_ANNOTATION_OUTPUT": 3,
-        "RESULTS_PATH_OUTPUT": 3, "URL_OUTPUT": 4},
+        "RESULTS_PATH_OUTPUT": 3, "URL_OUTPUT": 4, "WORKFLOW_UUID_OUTPUT": 1},
     "__workflows/SLURM_Run_Workflow_Batched.py": {
-        "FILE_ANNOTATION_OUTPUT": 1},
+        "FILE_ANNOTATION_OUTPUT": 1, "WORKFLOW_UUID_OUTPUT": 2},
     "_data/SLURM_Get_Results.py": {
         "FILE_ANNOTATION_OUTPUT": 2, "URL_OUTPUT": 1},
     "_data/SLURM_Get_Update.py": {
