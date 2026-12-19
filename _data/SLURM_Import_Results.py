@@ -4291,7 +4291,7 @@ def ensure_result_import_orders(orders, *, allow_submit=True):
         logger.info("Resuming existing import order %s", order["UUID"])
 
 
-def _no_image_results(permanent_storage_path, other_outputs_requested):
+def _skip_import_without_images(permanent_storage_path, other_outputs_requested):
     """Skip the image import for results without images, or fail when it was the only output."""
     logger.warning("No image files found in %s", permanent_storage_path)
     if not other_outputs_requested:
@@ -4386,7 +4386,7 @@ def _process_importer_workflow_locked(
                     "recovery record. Review existing registrations before retrying: "
                     + ", ".join(previous))
         if not find_supported_image_paths(permanent_storage_path):
-            return _no_image_results(permanent_storage_path, other_outputs_requested)
+            return _skip_import_without_images(permanent_storage_path, other_outputs_requested)
         if recovery:
             # A crash during renaming or OMERO destination creation is ambiguous.
             # Preserve that fact instead of repeating those side effects blindly.
