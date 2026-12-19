@@ -1,4 +1,6 @@
 pytest>=8,<9
 biomero-schema>=0.3.0b4,<0.4
 biomero-shallower>=0.1.0b11,<0.2
-biomero>=2.9.0b32,<3
+# master is on the 2.9 line. The 1.9 beta branch (release/1.9-beta, scripts 2.10.0b1)
+# installs its core explicitly. Raise the cap to <2.11 when master moves to 2.10.
+biomero>=2.9.0b32,<2.10
