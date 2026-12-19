@@ -73,6 +73,7 @@ from biomero.detached import detached_mode_enabled
 from biomero.eventsourcing import (Task, WorkflowCancelled,
                                    WorkflowInterrupted, WorkflowTracker,
                                    is_launcher_task)
+from eventsourcing.application import AggregateNotFoundError
 from biomero.metadata_views import WF_FILE_PARAMS_PREFIX, WF_PARAMS_PREFIX
 from biomero.slurm_client import REQUEUEABLE_JOB_STATES, SlurmJob
 from dataclasses import dataclass
@@ -1092,7 +1093,11 @@ def runScript() -> None:
                            optional=True,
                            grouping="02.9", 
                            description="Cleanup temporary files after completion (default: True). Turn off for debugging.",
-                           default=True)
+                           default=True),
+            omscripts.String(constants.conversion.PARENT_WORKFLOW_ID,
+                             optional=True,
+                             grouping="99",
+                             description="Set by the batched workflow script; leave empty.")
 
         ]
         # Generate script parameters for all our workflows
@@ -1276,6 +1281,7 @@ def runScript() -> None:
             # starting any expensive transfer or analysis work.
             validate_remote_shallower_ready(slurmClient, use_zarr_format)
 
+            parent_wf_id = read_parent_workflow_id(client, slurmClient, user)
             # Start tracking the workflow on a unique ID
             wf_id = ensure_tracking_uuid(
                 slurmClient.workflowTracker.initiate_workflow(
@@ -1285,6 +1291,10 @@ def runScript() -> None:
                     group
                 )
             )
+            if parent_wf_id:
+                # The batched parent reads the outcome of this workflow
+                client.setOutput(constants.results.WORKFLOW_UUID_OUTPUT,
+                                 rstring(str(wf_id)))
             # Early validation: Check importer write access if needed
             # This prevents expensive SLURM operations if we can't write results
             validate_importer_write_access(slurmClient, conn, client)
@@ -1324,7 +1334,7 @@ def runScript() -> None:
                     email, group, use_zarr_format, ome_zarr_version,
                     roi_label_pattern=roi_label_pattern,
                     output_settings=output_settings,
-                    UI_messages=UI_messages)
+                    UI_messages=UI_messages, parent_wf_id=parent_wf_id)
 
             client.setOutput(constants.results.MESSAGE_OUTPUT,
                              rstring(UI_messages))
@@ -1602,6 +1612,42 @@ def cancel_workflow_run(slurmClient: SlurmClient,
     return f"{UI_messages}{reason}"
 
 
+def read_parent_workflow_id(client: Any, slurmClient: SlurmClient,
+                            user: int) -> Optional[UUID]:
+    """Read the batched workflow that started this run, if any.
+
+    Args:
+        client (Any): OMERO script client.
+        slurmClient (SlurmClient): Active SLURM client.
+        user (int): OMERO user ID of the caller.
+
+    Returns:
+        Optional[UUID]: The parent workflow ID, or None when none was given
+            or workflow tracking is disabled.
+
+    Raises:
+        ValueError: When the ID is not a workflow of the caller. One message
+            for every reason, so nothing is revealed about other workflows.
+    """
+    given = unwrap(client.getInput(constants.conversion.PARENT_WORKFLOW_ID))
+    if not given:
+        logger.debug("No parent workflow given; running standalone")
+        return None
+    if not slurmClient.track_workflows:
+        logger.debug("Workflow tracking is disabled; ignoring the parent workflow")
+        return None
+    try:
+        parent_wf_id = UUID(str(given))
+        parent_is_callers = slurmClient.get_workflow(parent_wf_id).user == user
+    except (ValueError, AggregateNotFoundError):
+        parent_is_callers = False
+    if not parent_is_callers:
+        raise ValueError(f"{constants.conversion.PARENT_WORKFLOW_ID} must be "
+                         f"one of your own workflows, or empty.")
+    logger.info(f"Running as a batch of parent workflow {parent_wf_id}")
+    return parent_wf_id
+
+
 def execute_workflow_pipeline(client: Any,
                               conn: BlitzGateway,
                               slurmClient: SlurmClient,
@@ -1619,7 +1665,8 @@ def execute_workflow_pipeline(client: Any,
                               UI_messages: str = "",
                               zipfile: Optional[str] = None,
                               resume: bool = False,
-                              stop_check: Optional[Callable[[], None]] = None
+                              stop_check: Optional[Callable[[], None]] = None,
+                              parent_wf_id: Optional[UUID] = None
                               ) -> str:
     """Run one workflow request end to end: transfer, convert, submit, import.
 
@@ -1668,6 +1715,9 @@ def execute_workflow_pipeline(client: Any,
             Called between the steps, next to the cancel check. Such an
             interruption leaves the workflow and its tasks as they are and
             propagates to the caller.
+        parent_wf_id (Optional[UUID]): The batched workflow that started this
+            run inline. When its cancel is requested, this run is cancelled
+            too, as a cancel of its own.
 
     Returns:
         str: The accumulated UI messages, for the script output.
@@ -1676,7 +1726,8 @@ def execute_workflow_pipeline(client: Any,
         RuntimeError: When resuming and the task history cannot be read.
         WorkflowInterrupted: When ``stop_check`` stops the run.
     """
-    pipeline = PipelineRun(client, conn, slurmClient, wf_id, stop_check)
+    pipeline = PipelineRun(client, conn, slurmClient, wf_id, stop_check,
+                           parent_wf_id)
     try:
         return run_pipeline_stages(
             pipeline, workflows, selected_output,
@@ -1707,12 +1758,15 @@ class PipelineRun:
         wf_id (UUID): Workflow UUID the run executes under.
         stop_check (Optional[Callable[[], None]]): The caller's own check;
             None when the caller has none.
+        parent_wf_id (Optional[UUID]): The batched workflow that started this
+            run inline; None for any other run.
     """
     client: Any
     conn: BlitzGateway
     slurmClient: SlurmClient
     wf_id: UUID
     stop_check: Optional[Callable[[], None]] = None
+    parent_wf_id: Optional[UUID] = None
 
     @property
     def tracker(self) -> WorkflowTracker:
@@ -1729,8 +1783,19 @@ class PipelineRun:
             self.stop_check()
 
     def raise_if_stopped(self) -> None:
-        """Stop between steps: on the caller's own check, or on a cancel."""
+        """Stop between steps: on the caller's own check, or on a cancel.
+
+        A cancel of the parent batched workflow becomes a cancel request of
+        this run, so it stops like any cancelled run: its Slurm jobs are
+        cancelled and the reason says why.
+        """
         self.raise_if_claim_lost()
+        if (self.parent_wf_id is not None
+                and self.tracker.is_workflow_cancel_requested(self.parent_wf_id)):
+            logger.info(f"Parent workflow {self.parent_wf_id} was cancelled; "
+                        f"cancelling workflow {self.wf_id}")
+            self.tracker.request_workflow_cancel(
+                self.wf_id, f"Parent {self.parent_wf_id} cancelled")
         self.tracker.raise_if_cancel_requested(self.wf_id)
 
 
