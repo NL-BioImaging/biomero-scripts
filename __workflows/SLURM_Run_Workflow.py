@@ -1555,9 +1555,8 @@ def cancel_workflow_run(slurmClient: SlurmClient,
     whose jobs Slurm cancelled, or that have none, get the status CANCELLED
     before they fail. When the jobs cannot be cancelled the workflow and its
     tasks are failed anyway, keeping their last status, and the failure reason
-    says which jobs to cancel by hand. When the tasks
-    cannot be read, the workflow is failed and the reason says that its jobs
-    are unknown.
+    says which jobs to cancel by hand. When the tasks cannot be read, the
+    workflow is failed and the reason says that its jobs are unknown.
 
     Args:
         slurmClient (SlurmClient): Active SLURM client.
@@ -1607,6 +1606,9 @@ def cancel_workflow_run(slurmClient: SlurmClient,
         if jobs_cancelled or not SlurmClient.positive_job_ids(task.job_ids):
             tracker.update_task_status(
                 task.id, constants.workflow_status.CANCELLED)
+        else:
+            logger.info(f"Task {task.id} keeps its last status "
+                        f"{task.status}: its Slurm jobs were not cancelled")
         tracker.fail_task(task.id, reason)
     tracker.fail_workflow(wf_id, reason)
     return f"{UI_messages}{reason}"
