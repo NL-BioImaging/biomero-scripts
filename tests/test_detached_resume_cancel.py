@@ -72,8 +72,10 @@ WORKFLOW = 'analysis'
 
 # Recording CANCELLED on the tasks a cancelled run closes (biomero-scripts#170)
 # needs both a source that does it and a core that has the status.
-SOURCE_RECORDS_CANCELLED = (
-    'workflow_status.CANCELLED' in SOURCE.read_text(encoding='utf-8'))
+SOURCE_RECORDS_CANCELLED = any(
+    isinstance(node, ast.Attribute) and node.attr == 'CANCELLED'
+    for function in NODES if function.name == 'cancel_workflow_run'
+    for node in ast.walk(function))
 CORE_HAS_CANCELLED = hasattr(biomero_constants.workflow_status, 'CANCELLED')
 # A source that records CANCELLED cannot run its cancel path on a core
 # without the status: those tests skip instead of failing in the source.
