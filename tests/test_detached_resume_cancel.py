@@ -284,6 +284,7 @@ def test_cancelled_run_cancels_jobs_closes_every_open_task_and_fails_the_workflo
     assert tracker.repository.get(transfer).status == cancelled
     assert tracker.repository.get(finished).status == 'COMPLETED'
     assert tracker.repository.get(launcher).status != cancelled
+    assert 'cancel them manually' not in message
     assert task_topics(tracker, running)[-2:] == ['StatusUpdated', 'TaskFailed']
 
 
@@ -303,9 +304,10 @@ def test_jobs_scancel_did_not_accept_keep_their_last_status(
         workflowTracker=tracker, cancel_slurm_jobs=scancel,
         get_workflow_tasks=lambda wf: history_of(tracker, wf))
 
-    runner_namespace()['cancel_workflow_run'](
+    message = runner_namespace()['cancel_workflow_run'](
         slurm, workflow_id, 'Cancelled: asked', '')
 
+    assert 'cancel them manually' in message
     assert tracker.repository.get(running).status == 'RUNNING'
     assert tracker.repository.get(running).failed
     assert tracker.repository.get(transfer).status == (
@@ -318,9 +320,10 @@ def test_run_cancelled_before_any_task_records_no_task_status(
         workflowTracker=tracker, cancel_slurm_jobs=Mock(return_value=None),
         get_workflow_tasks=lambda wf: [])
 
-    runner_namespace()['cancel_workflow_run'](
+    message = runner_namespace()['cancel_workflow_run'](
         slurm, workflow_id, 'Cancelled: asked', '')
 
+    assert 'cancel them manually' not in message
     assert 'StatusUpdated' not in task_topics(tracker, workflow_id)
     assert last_event(tracker, workflow_id) == 'WorkflowFailed'
 
