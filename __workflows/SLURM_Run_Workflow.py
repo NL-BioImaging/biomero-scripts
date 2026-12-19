@@ -1551,9 +1551,11 @@ def cancel_workflow_run(slurmClient: SlurmClient,
 
     Every task of the workflow that did not finish is failed with the reason,
     whatever stage it belongs to; the Slurm jobs to cancel are the ones those
-    tasks submitted. The launcher task is bookkeeping and is left alone. When
-    the jobs cannot be cancelled the workflow and its tasks are failed anyway,
-    and the failure reason says which jobs to cancel by hand. When the tasks
+    tasks submitted. The launcher task is bookkeeping and is left alone. Tasks
+    whose jobs Slurm cancelled, or that have none, get the status CANCELLED
+    before they fail. When the jobs cannot be cancelled the workflow and its
+    tasks are failed anyway, keeping their last status, and the failure reason
+    says which jobs to cancel by hand. When the tasks
     cannot be read, the workflow is failed and the reason says that its jobs
     are unknown.
 
@@ -1588,15 +1590,23 @@ def cancel_workflow_run(slurmClient: SlurmClient,
     logger.info(f"{reason}; cancelling Slurm jobs {slurm_job_ids} and "
                 f"{len(open_tasks)} open tasks")
     try:
-        slurmClient.cancel_slurm_jobs(slurm_job_ids)
+        result = slurmClient.cancel_slurm_jobs(slurm_job_ids)
+        jobs_cancelled = result is None or bool(result.ok)
     except Exception as e:
         # The tasks and the workflow are failed anyway; the jobs may still be
         # running on Slurm.
+        jobs_cancelled = False
         logger.error(f"Could not cancel Slurm jobs {slurm_job_ids} of "
                      f"workflow {wf_id}: {e}", exc_info=True)
+    if not jobs_cancelled:
         reason += (f" Slurm jobs {slurm_job_ids} could not be cancelled; "
                    f"cancel them manually.")
     for task in open_tasks:
+        # Slurm accepted the cancel, or there is no job: the task was
+        # cancelled. Otherwise its real state is unknown: keep the last one.
+        if jobs_cancelled or not SlurmClient.positive_job_ids(task.job_ids):
+            tracker.update_task_status(
+                task.id, constants.workflow_status.CANCELLED)
         tracker.fail_task(task.id, reason)
     tracker.fail_workflow(wf_id, reason)
     return f"{UI_messages}{reason}"
