@@ -386,7 +386,7 @@ if IMPORTER_ENABLED and SHALLOW_ZARR_ENABLED:
         )
 
 # Version constant for easy version management
-VERSION = "2.10.0b2"
+VERSION = "2.10.0b3"
 
 
 def load_canonical_input_snapshot(slurm_client: SlurmClient,

@@ -30,7 +30,7 @@ _DEFAULT_REASON = "Cancelled by user"
 _MAX_REASON_LENGTH = 200
 
 # Version constant for easy version management
-VERSION = "2.10.0b2"
+VERSION = "2.10.0b3"
 
 logger = logging.getLogger(__name__)
 
