@@ -1291,6 +1291,10 @@ def runScript() -> None:
                     group
                 )
             )
+            if parent_wf_id:
+                # The batched parent reads the outcome of this workflow
+                client.setOutput(constants.results.WORKFLOW_UUID,
+                                 rstring(str(wf_id)))
             # Early validation: Check importer write access if needed
             # This prevents expensive SLURM operations if we can't write results
             validate_importer_write_access(slurmClient, conn, client)

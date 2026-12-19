@@ -51,10 +51,11 @@ from omero.gateway import BlitzGateway
 import omero.util.script_utils as script_utils
 import omero.scripts as omscripts
 from biomero import SlurmClient, constants
+from biomero.database import EngineManager, WorkflowProgressView
 from biomero.detached import detached_mode_enabled
 import logging
 from itertools import islice
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 from uuid import UUID
 import time as timesleep
 import pprint
@@ -711,9 +712,13 @@ def await_batches(conn, slurmClient, wf_id, processes, task_ids,
                   UI_messages):
     """Wait for the batch scripts to end, recording each batch on its task.
 
+    A batch counts as completed when its own workflow is `DONE`; a script that
+    returns normally can still have failed its workflow. Only when that status
+    cannot be read does the script's return code decide, as in a detached run.
     When a cancel was requested for the parent workflow, the batches stop by
     themselves (each batch's own run reads the parent's cancel); every batch
-    that ends after the parent saw the cancel is recorded as cancelled.
+    that ends without completing after the parent saw the cancel is recorded as
+    cancelled.
 
     Args:
         conn: OMERO BlitzGateway connection, kept alive while waiting
@@ -776,9 +781,15 @@ def await_batches(conn, slurmClient, wf_id, processes, task_ids,
                     raise
 
                 if return_code:  # None if not finished
+                    batch_status = None
                     try:
                         results = process.getResults(
                             0)  # 0 ms; RtypeDict
+                        if (return_code.getValue() == 0 and
+                                constants.results.WORKFLOW_UUID in results):
+                            batch_status = read_batch_status(
+                                slurmClient, results[
+                                    constants.results.WORKFLOW_UUID].getValue())
                         if constants.results.MESSAGE_OUTPUT in results:
                             result_msg = results[
                                 constants.results.MESSAGE_OUTPUT
@@ -798,11 +809,17 @@ def await_batches(conn, slurmClient, wf_id, processes, task_ids,
                         raise
 
                     finished.append(i)
-                    if cancel_seen:
+                    if batch_status is None:
+                        # Outcome unknown: the return code decides, and a batch
+                        # that ended after the cancel is not trusted to be done
+                        batch_completed = (return_code.getValue() == 0
+                                           and not cancel_seen)
+                    else:
+                        batch_completed = (
+                            batch_status == constants.workflow_status.DONE)
+                    if cancel_seen and not batch_completed:
                         # The parent's cancel reached the batch: its own run stops
-                        # and cancels its Slurm jobs. The parent cannot see the
-                        # batch's own outcome, so a batch that still completed
-                        # is counted as cancelled too; its own run shows the truth.
+                        # and cancels its Slurm jobs.
                         msg = f"Batch {i} - [{remaining_batches[i]}] cancelled."
                         logger.info(msg)
                         UI_messages['Message'].extend([msg])
@@ -810,7 +827,7 @@ def await_batches(conn, slurmClient, wf_id, processes, task_ids,
                             task_id, "Batch cancelled.")
                         cancelled_batches += 1
                         not_completed_batches += 1
-                    elif return_code.getValue() == 0:
+                    elif batch_completed:
                         msg = f"Batch {i} - [{remaining_batches[i]}] finished."
                         logger.info(
                             msg)
@@ -877,6 +894,39 @@ def await_batches(conn, slurmClient, wf_id, processes, task_ids,
         return (f"Cancelled: {not_completed_batches} of {len(batch_ids_list)} "
                 f"batches ended without completing")
     return "One or more workflow batches failed" if wf_failed else None
+
+
+def read_batch_status(slurmClient, batch_wf_id) -> Optional[str]:
+    """Read the final status of a batch's own workflow.
+
+    A batch script returns normally even when its workflow failed or was
+    cancelled, so the parent reads the status the way a detached parent does.
+
+    Args:
+        slurmClient: SlurmClient for accessing workflow tracking
+        batch_wf_id: The batch's workflow ID, as it reported it
+
+    Returns:
+        Optional[str]: The status when it is final; None when it cannot be
+            told (tracking off, malformed ID, no progress view or row, not
+            final yet, or a read error).
+    """
+    if not slurmClient.track_workflows:
+        return None
+    try:
+        with EngineManager.get_session() as session:
+            row = session.query(WorkflowProgressView).filter(
+                WorkflowProgressView.workflow_id == UUID(str(batch_wf_id))
+            ).first()
+            status = row.status if row else None
+    except Exception as e:
+        logger.warning(f"Could not read the status of batch workflow {batch_wf_id}: {e}")
+        return None
+    if status not in constants.workflow_status.FINAL:
+        logger.info(f"Status of batch workflow {batch_wf_id} is not final ({status}); "
+                    "judging the batch by its return code")
+        return None
+    return status
 
 
 def add_batch_supervisor_metadata_for_batch(conn, slurmClient, supervisor_wf_id, batch_index, batch_ids, total_batches, base_inputs, effective_type=None):
