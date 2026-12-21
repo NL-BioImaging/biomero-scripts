@@ -1684,6 +1684,8 @@ def cancel_workflow_run(slurmClient: SlurmClient,
     if any(task.task_name in IMPORT_SCRIPTS for task in open_tasks):
         # The import script is stopped where it is; its orders to the
         # importer are not withdrawn.
+        logger.info(f"Workflow {wf_id} was aborted during the import of "
+                    f"its results; imported and queued results stay in OMERO")
         reason += (" The import of the results was stopped; results already "
                    "imported or queued for import stay in OMERO.")
     for task in open_tasks:
