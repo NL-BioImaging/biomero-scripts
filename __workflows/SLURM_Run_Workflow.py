@@ -1635,7 +1635,9 @@ def cancel_workflow_run(slurmClient: SlurmClient,
     the workflow and their tasks are failed anyway, keeping their last status,
     and the failure reason says which jobs to cancel by hand. When the tasks
     cannot be read, the workflow is failed and the reason says that its jobs
-    are unknown.
+    are unknown. When the run was importing its results, the reason says that
+    the import was stopped and that results already imported or queued for
+    import stay in OMERO.
 
     Args:
         slurmClient (SlurmClient): Active SLURM client.
@@ -1689,6 +1691,13 @@ def cancel_workflow_run(slurmClient: SlurmClient,
     if not jobs_cancelled and unconfirmed_job_ids:
         reason += (f" Slurm jobs {unconfirmed_job_ids} could not be "
                    f"cancelled; cancel them manually.")
+    if any(task.task_name in IMPORT_SCRIPTS for task in open_tasks):
+        # The import script is stopped where it is; its orders to the
+        # importer are not withdrawn.
+        logger.info(f"Workflow {wf_id} was aborted during the import of "
+                    f"its results; imported and queued results stay in OMERO")
+        reason += (" The import of the results was stopped; results already "
+                   "imported or queued for import stay in OMERO.")
     for task in open_tasks:
         close_cancelled_task(
             tracker, task, jobs_cancelled, ended_states, reason)
