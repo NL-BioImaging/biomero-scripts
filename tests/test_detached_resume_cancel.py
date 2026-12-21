@@ -369,6 +369,18 @@ reads_ended_jobs = pytest.mark.skipif(
     not (SOURCE_READS_ENDED_JOBS and CORE_HAS_CANCELLED),
     reason='needs a source that asks Slurm for the state of jobs scancel '
            'refused, and a core with workflow_status.CANCELLED')
+# A run aborted during its import says what the abort leaves behind
+# (biomero-scripts#170): the cancel functions look at IMPORT_SCRIPTS.
+SOURCE_SAYS_IMPORT_STOPPED = any(
+    isinstance(node, ast.Name) and node.id == 'IMPORT_SCRIPTS'
+    for function in NODES if function.name in CANCEL_FUNCTIONS
+    for node in ast.walk(function))
+says_import_stopped = pytest.mark.skipif(
+    not (SOURCE_SAYS_IMPORT_STOPPED and CORE_HAS_CANCELLED),
+    reason='needs a source that names the stopped import in the reason of a '
+           'cancelled run, and a core with workflow_status.CANCELLED')
+IMPORT_STOPPED = ('The import of the results was stopped; results already '
+                  'imported or queued for import stay in OMERO.')
 SCANCEL_REFUSED = SimpleNamespace(ok=False, stderr='Invalid job id specified')
 
 
@@ -1174,3 +1186,46 @@ def test_unreadable_tasks_still_fail_the_workflow(tracker, workflow_id):
     assert 'unknown' in message and 'cancel them manually' in message
     assert 'Slurm jobs [' not in message
     slurm.cancel_slurm_jobs.assert_not_called()
+
+
+def abort_run(tracker, workflow_id):
+    """Abort the workflow; Slurm accepts the cancel (nothing left to cancel)."""
+    scancel = Mock(return_value=None)
+    slurm = SimpleNamespace(
+        workflowTracker=tracker, cancel_slurm_jobs=scancel,
+        get_workflow_tasks=lambda wf: history_of(tracker, wf))
+    message = runner_namespace()['cancel_workflow_run'](
+        slurm, workflow_id, 'Cancelled: asked', '')
+    return message, scancel
+
+
+@says_import_stopped
+def test_abort_inside_the_import_says_what_stays_in_omero(
+        tracker, workflow_id):
+    analysis = add_task(tracker, workflow_id, WORKFLOW, [42], 'COMPLETED',
+                        outcome='completed')
+    importing = add_task(tracker, workflow_id, IMPORT, status='IMPORTING')
+
+    message, scancel = abort_run(tracker, workflow_id)
+
+    assert message == f'Cancelled: asked {IMPORT_STOPPED}'
+    scancel.assert_called_once_with([])
+    assert tracker.repository.get(analysis).completed
+    assert not tracker.repository.get(analysis).failed
+    recorded = tracker.repository.get(importing)
+    assert recorded.status == 'CANCELLED'
+    assert recorded.failed
+    assert recorded.result_message == f'Cancelled: asked {IMPORT_STOPPED}'
+    assert last_event(tracker, workflow_id) == 'WorkflowFailed'
+
+
+@says_import_stopped
+@pytest.mark.parametrize('stage', [EXPORT, WORKFLOW])
+def test_abort_before_the_import_does_not_mention_it(
+        tracker, workflow_id, stage):
+    add_task(tracker, workflow_id, stage, [42] if stage == WORKFLOW else [],
+             'RUNNING')
+
+    message, _ = abort_run(tracker, workflow_id)
+
+    assert message == 'Cancelled: asked'
