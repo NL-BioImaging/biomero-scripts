@@ -14,7 +14,8 @@ claim that started the check.
 
 It takes no inputs, is not admin-only and is harmless to run by hand: the
 only effect is a fresh stored check. On success it prints nothing, so a run
-leaves a job row and no output files. Details go to the BIOMERO log only; an
+leaves a job row and no output files (the script is not dynamic, so OMERO does
+not run it an extra time to compute its parameters). Details go to the BIOMERO log only; an
 unreachable cluster is a stored result, not an error.
 """
 
@@ -22,7 +23,6 @@ import logging
 import logging.handlers
 import os
 
-import omero
 import omero.scripts as omscripts
 from biomero import SlurmClient
 from biomero.database import (
@@ -78,7 +78,10 @@ def runScript() -> None:
         need to run it. Running it by hand only refreshes the stored check
         that the Run Workflow page shows.
         """,
-        namespaces=[omero.constants.namespaces.NSDYNAMIC],
+        # No dynamic namespace: it can make OMERO run the script once more, as a
+        # parameter job, before a run, and that job leaves a stdout and
+        # a stderr file (the ParseExit trace) for each check. The script has
+        # no inputs to compute, so OMERO parses it once, at upload.
         version=VERSION,
         authors=["Torec Luik"],
         institutions=["Amsterdam UMC"],
@@ -99,11 +102,14 @@ def runScript() -> None:
 if __name__ == "__main__":
     # Log to the BIOMERO log file only. A stream handler would write to the
     # script's stdout or stderr, and OMERO stores a non-empty one as a file.
+    # force=True: basicConfig does nothing when an imported module already
+    # put a handler on the root logger, which would then print to the stream.
     OMERODIR = os.environ.get("OMERODIR", "/opt/omero/server/OMERO.server")
     LOGDIR = os.path.join(OMERODIR, "var", "log")
     LOGFORMAT = "%(asctime)s %(levelname)-5.5s [%(name)40s] " \
                 "[%(process)d] (%(threadName)-10s) %(message)s"
     logging.basicConfig(level=logging.DEBUG,
+                        force=True,
                         format=LOGFORMAT,
                         handlers=[
                             logging.handlers.RotatingFileHandler(
