@@ -58,6 +58,39 @@ from sqlalchemy.orm import Session
 
 logger = logging.getLogger(__name__)
 VERSION = "2.9.0"
+
+
+def mark_cluster_check_stale(reason: str, configfile: str = '') -> None:
+    """Mark the stored cluster check stale after a change event.
+
+    The next status read then starts one new check instead of waiting for
+    the interval (``[SLURM] cluster_check_interval``). Best effort: it never
+    raises, and does nothing when core has no cluster check or no tracking
+    database is configured.
+
+    Args:
+        reason (str): What changed, for the log.
+        configfile (str): Optional path of an extra configuration file.
+    """
+    try:
+        from biomero.database import (
+            EngineHolder, EngineManager, mark_cluster_snapshot_stale)
+        url = os.getenv(constants.slurm_env.SQLALCHEMY_URL)
+        if not url:
+            url = SlurmClient.load_config(configfile).get(
+                "ANALYTICS", "sqlalchemy_url", fallback=None)
+        if not url:
+            return
+        holder = EngineHolder()
+        EngineManager.acquire(holder, sqlalchemy_url=url)
+        try:
+            mark_cluster_snapshot_stale(EngineManager.get_session())
+        finally:
+            EngineManager.release(holder)
+        logger.info(f"Marked the stored cluster check stale: {reason}")
+    except Exception as error:
+        logger.warning(f"Could not mark the cluster check stale "
+                       f"({reason}): {error!r}")
 # Ping interval of the OMERO session keepalive; stays well below OMERO's
 # default 10-minute session timeout.
 SCRIPT_CLIENT_KEEPALIVE_SECONDS = 60
@@ -924,6 +957,11 @@ def runScript():
                     # 4. Submit one bounded workflow + converter image array.
                     image_array_id = slurmClient.setup_container_images(
                         extra_image_specs=converter_specs)
+                    # The installed workflow versions are about to change:
+                    # the stored cluster check must show them soon.
+                    mark_cluster_check_stale(
+                        "Slurm Init submitted the workflow images",
+                        configfile)
 
                     # 5. Start the analytics views, rebuilding them when allowed
                     reset_tables, rebuild_note = choose_view_reset(
