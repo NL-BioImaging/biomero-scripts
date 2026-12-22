@@ -11,6 +11,8 @@ import ast
 import contextlib
 import logging
 import os
+import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -218,6 +220,82 @@ def test_the_script_has_no_inputs_no_admin_check_and_no_stream_output():
     for forbidden in ('isAdmin', 'is_admin', 'print(', 'StreamHandler',
                       'setOutput', 'sys.stdout'):
         assert forbidden not in source, forbidden
+    # A dynamic script is run by OMERO once more, as a parameter job, before
+    # every run; that job leaves a stdout and a stderr file (the ParseExit
+    # trace of omscripts.client) per check.
+    assert 'NSDYNAMIC' not in source
+    assert not any(keyword.arg == 'namespaces'
+                   for keyword in clients[0].keywords)
+
+
+RUNNER = """
+import logging, runpy, sys, types
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+if {pollute!r}:
+    # An imported module that configured the root logger before the script.
+    logging.getLogger().addHandler(logging.StreamHandler(sys.stdout))
+
+# Only the OMERO client is faked; the logging setup, imports and the
+# check-and-store path are the script's own.
+omero = types.ModuleType('omero')
+scripts = types.ModuleType('omero.scripts')
+class Client:
+    def closeSession(self):
+        pass
+scripts.client = lambda *args, **kwargs: Client()
+omero.scripts = scripts
+omero.constants = SimpleNamespace(
+    namespaces=SimpleNamespace(NSDYNAMIC='dynamic'))
+sys.modules['omero'] = omero
+sys.modules['omero.scripts'] = scripts
+
+import biomero
+from biomero.cluster_load import ClusterSnapshot
+
+class Light:
+    def __enter__(self):
+        return self
+    def __exit__(self, *exc):
+        return False
+    def check_cluster(self, timeout):
+        # Chatter at every level, as the libraries do during a check.
+        for name in ('paramiko.transport', 'urllib3', 'fabric', 'biomero'):
+            logging.getLogger(name).info('chatter')
+            logging.getLogger(name).warning('chatter')
+        return ClusterSnapshot(
+            reachable=True, failure=None, versions={{}},
+            checked_at=datetime(2026, 12, 22, tzinfo=timezone.utc))
+
+biomero.SlurmClient.from_config = classmethod(lambda cls, **kw: Light())
+runpy.run_path({script!r}, run_name='__main__')
+"""
+
+
+@pytest.mark.parametrize('pollute', [False, True],
+                         ids=['clean_root', 'root_already_has_a_handler'])
+def test_a_real_run_writes_nothing_to_stdout_or_stderr(
+        tmp_path, tracking_db, pollute):
+    """The script's own ``__main__`` setup, with the real streams.
+
+    OMERO stores a non-empty stdout or stderr of a run as an OriginalFile
+    linked to its job, so any byte here is a file per check. Everything must
+    go to ``var/log/biomero.log``.
+    """
+    log_dir = tmp_path / 'var' / 'log'
+    log_dir.mkdir(parents=True)
+    env = dict(os.environ, OMERODIR=str(tmp_path), PYTHONWARNINGS='ignore')
+    env.pop('PYTHONSTARTUP', None)
+    result = subprocess.run(
+        [sys.executable, '-c',
+         RUNNER.format(pollute=pollute, script=str(STATUS))],
+        env=env, capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ''
+    assert result.stderr == ''
+    log = (log_dir / 'biomero.log').read_text(encoding='utf-8')
+    assert 'Stored cluster check: reachable=True' in log
 
 
 # --- Change events -----------------------------------------------------------

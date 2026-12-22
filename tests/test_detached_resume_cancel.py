@@ -8,6 +8,7 @@ import ast
 import contextlib
 import logging
 import os
+import re
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -26,7 +27,8 @@ TREE = ast.parse(SOURCE.read_text(encoding='utf-8'))
 NODE_NAMES = {
     'WorkflowResume', 'ResumeDecision', 'load_task_history', 'task_completed',
     'slurm_job_failed', 'results_imported', 'decide_workflow_resume',
-    'cancel_workflow_run', 'read_ended_job_states', 'close_cancelled_task',
+    'add_sentence', 'cancel_workflow_run', 'read_ended_job_states',
+    'close_cancelled_task',
     'register_detached_launcher',
     'execute_workflow_pipeline', 'run_pipeline_stages', 'export_data_stage',
     'convert_data_stage', 'submit_workflow_jobs', 'monitor_slurm_jobs',
@@ -72,8 +74,13 @@ from biomero.slurm_client import (  # noqa: E402
 WORKFLOW = 'analysis'
 
 # The cancel is spread over these functions of the source.
-CANCEL_FUNCTIONS = {'cancel_workflow_run', 'close_cancelled_task',
-                    'read_ended_job_states'}
+CANCEL_FUNCTIONS = {'add_sentence', 'cancel_workflow_run',
+                    'close_cancelled_task', 'read_ended_job_states'}
+# The sentences the cancel adds to the user's reason follow a sentence break
+# when the reason has none (biomero-scripts#170). Older sources join with a
+# space only.
+SOURCE_BREAKS_SENTENCES = any(
+    function.name == 'add_sentence' for function in NODES)
 
 # Recording CANCELLED on the tasks a cancelled run closes (biomero-scripts#170)
 # needs both a source that does it and a core that has the status.
@@ -381,6 +388,9 @@ says_import_stopped = pytest.mark.skipif(
            'cancelled run, and a core with workflow_status.CANCELLED')
 IMPORT_STOPPED = ('The import of the results was stopped; results already '
                   'imported or queued for import stay in OMERO.')
+# 'Cancelled: asked' is the user's reason, typed without a full stop.
+ASKED_THEN = 'Cancelled: asked. ' if SOURCE_BREAKS_SENTENCES else \
+    'Cancelled: asked '
 SCANCEL_REFUSED = SimpleNamespace(ok=False, stderr='Invalid job id specified')
 
 
@@ -1208,14 +1218,14 @@ def test_abort_inside_the_import_says_what_stays_in_omero(
 
     message, scancel = abort_run(tracker, workflow_id)
 
-    assert message == f'Cancelled: asked {IMPORT_STOPPED}'
+    assert message == f'{ASKED_THEN}{IMPORT_STOPPED}'
     scancel.assert_called_once_with([])
     assert tracker.repository.get(analysis).completed
     assert not tracker.repository.get(analysis).failed
     recorded = tracker.repository.get(importing)
     assert recorded.status == 'CANCELLED'
     assert recorded.failed
-    assert recorded.result_message == f'Cancelled: asked {IMPORT_STOPPED}'
+    assert recorded.result_message == f'{ASKED_THEN}{IMPORT_STOPPED}'
     assert last_event(tracker, workflow_id) == 'WorkflowFailed'
 
 
@@ -1229,3 +1239,49 @@ def test_abort_before_the_import_does_not_mention_it(
     message, _ = abort_run(tracker, workflow_id)
 
     assert message == 'Cancelled: asked'
+
+
+@says_import_stopped
+@pytest.mark.skipif(not SOURCE_BREAKS_SENTENCES,
+                    reason='needs a source that breaks the sentence')
+@pytest.mark.parametrize('reason,joined', [
+    ('Admin stops the import', 'Admin stops the import. '),
+    ('Admin stops the import.', 'Admin stops the import. '),
+    ('Why not?', 'Why not? '),
+    ('Stop!  ', 'Stop! '),
+])
+def test_the_added_sentence_follows_a_sentence_break(
+        tracker, workflow_id, reason, joined):
+    add_task(tracker, workflow_id, IMPORT, status='IMPORTING')
+    slurm = SimpleNamespace(
+        workflowTracker=tracker, cancel_slurm_jobs=Mock(return_value=None),
+        get_workflow_tasks=lambda wf: history_of(tracker, wf))
+
+    message = runner_namespace()['cancel_workflow_run'](
+        slurm, workflow_id, reason, '')
+
+    assert message == f'{joined}{IMPORT_STOPPED}'
+    # OMERO.biomero's banner allow-list (WorkflowRunDetail.js OUTCOME_NOTES)
+    # takes the sentence out of the error with this expression; the break
+    # does not change the match, and the sentence is the same as before.
+    banner = re.compile(
+        r'The import of the results was stopped; results already imported '
+        r'or queued for import stay in OMERO\.')
+    assert banner.findall(message) == [IMPORT_STOPPED]
+
+
+@pytest.mark.skipif(not SOURCE_BREAKS_SENTENCES,
+                    reason='needs a source that breaks the sentence')
+@needs_core_cancelled
+def test_every_added_sentence_follows_a_sentence_break(tracker, workflow_id):
+    """Job ended, job not cancelled: each joins the reason's full stop."""
+    ended = add_task(tracker, workflow_id, WORKFLOW, [42], 'RUNNING')
+    open_ = add_task(tracker, workflow_id, WORKFLOW, [43], 'RUNNING')
+
+    message, _ = abort_with_states(
+        tracker, workflow_id, [ended, open_], {42: 'COMPLETED'})
+
+    assert message.startswith(
+        'Cancelled: asked. Slurm job 42 had already ended (COMPLETED); '
+        'its results were not imported. Slurm jobs [43] could not be '
+        'cancelled; cancel them manually.')
