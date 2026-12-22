@@ -2,9 +2,10 @@
 
 ``admin/SLURM_Cluster_Status.py`` builds a light client, stores the snapshot
 of ``check_cluster`` and prints nothing on success. Slurm Init and the Run
-Workflow script mark the stored check stale on change events. They need the
-cluster check of core (biomero#190), so the module skips until the installed
-core has it.
+Workflow scripts mark the stored check stale on change events, through core's
+``SlurmClient.mark_cluster_check_stale``; core owns that helper and the
+tracking database URL lookup and tests them. They need the cluster check of
+core (biomero#190), so the module skips until the installed core has it.
 """
 import ast
 import contextlib
@@ -13,7 +14,7 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Optional
+from unittest.mock import patch
 
 import pytest
 from sqlalchemy import create_engine
@@ -22,19 +23,23 @@ from sqlalchemy.orm import sessionmaker
 ROOT = Path(os.environ.get('BIOMERO_SCRIPTS_ROOT', Path(__file__).parents[1]))
 STATUS = ROOT / 'admin' / 'SLURM_Cluster_Status.py'
 RUN_WORKFLOW = ROOT / '__workflows' / 'SLURM_Run_Workflow.py'
+BATCHED = ROOT / '__workflows' / 'SLURM_Run_Workflow_Batched.py'
 INIT = ROOT / 'admin' / 'SLURM_Init_environment.py'
 if not STATUS.exists():
     pytest.skip('Source has no cluster status script',
                 allow_module_level=True)
 
 try:
+    from biomero import SlurmClient as CoreSlurmClient
     from biomero import database, ssh_recovery
     from biomero.cluster_load import (FAILURE_UNREACHABLE, ClusterSnapshot)
     from biomero.constants import slurm_env
 except ImportError:
     pytest.skip('Installed biomero has no cluster check',
                 allow_module_level=True)
-if not hasattr(database, 'store_cluster_snapshot'):
+if not (hasattr(database, 'store_cluster_snapshot')
+        and hasattr(CoreSlurmClient, 'read_tracking_database_url')
+        and hasattr(CoreSlurmClient, 'mark_cluster_check_stale')):
     pytest.skip('Installed biomero has no cluster check',
                 allow_module_level=True)
 
@@ -55,7 +60,7 @@ def load(source, names, **extra):
             if isinstance(node, ast.FunctionDef) and node.name in names]
     assert {node.name for node in body} == set(names)
     namespace = dict(os=os, logger=logging.getLogger('cluster-status-test'),
-                     Optional=Optional, **extra)
+                     **extra)
     exec(compile(ast.Module(body=body, type_ignores=[]), str(source), 'exec'),
          namespace)
     return namespace
@@ -90,8 +95,15 @@ def fake_slurm_client(result, ini=None, timeout=7):
     config = SimpleNamespace(
         get=lambda section, option, fallback=None:
         (ini or {}).get((section, option), fallback))
+    def read_tracking_database_url(configfile=''):
+        # Core's own lookup, on this test's ini values.
+        with patch.object(CoreSlurmClient, 'load_config',
+                          return_value=config):
+            return CoreSlurmClient.read_tracking_database_url(configfile)
+
     slurm = SimpleNamespace(
         from_config=from_config,
+        read_tracking_database_url=read_tracking_database_url,
         read_cluster_check_settings=lambda configfile='': SimpleNamespace(
             timeout=timeout, interval=60),
         load_config=lambda configfile='': config)
@@ -121,8 +133,7 @@ def reading(url):
 def status_script(result, ini=None, timeout=7):
     slurm, client, calls = fake_slurm_client(result, ini, timeout)
     namespace = load(
-        STATUS, ['tracking_database_url', 'check_and_store'],
-        SlurmClient=slurm, constants=SimpleNamespace(slurm_env=slurm_env),
+        STATUS, ['check_and_store'], SlurmClient=slurm,
         EngineHolder=database.EngineHolder,
         EngineManager=database.EngineManager,
         store_cluster_snapshot=database.store_cluster_snapshot)
@@ -178,14 +189,13 @@ def test_without_a_tracking_database_it_fails_before_asking_the_cluster(
     assert calls == [] and client.timeouts == []
 
 
-def test_database_url_comes_from_the_environment_then_the_ini(monkeypatch):
+def test_database_url_comes_from_core_with_its_precedence(monkeypatch):
     ini = {('ANALYTICS', 'sqlalchemy_url'): 'sqlite:///from-ini.db'}
-    namespace, _, _ = status_script(snapshot(), ini=ini)
-    url = namespace['tracking_database_url']
+    slurm, _, _ = fake_slurm_client(snapshot(), ini=ini)
     monkeypatch.delenv(slurm_env.SQLALCHEMY_URL, raising=False)
-    assert url() == 'sqlite:///from-ini.db'
+    assert slurm.read_tracking_database_url() == 'sqlite:///from-ini.db'
     monkeypatch.setenv(slurm_env.SQLALCHEMY_URL, 'sqlite:///from-env.db')
-    assert url() == 'sqlite:///from-env.db'
+    assert slurm.read_tracking_database_url() == 'sqlite:///from-env.db'
 
 
 def test_releases_the_database_engine(tracking_db):
@@ -221,55 +231,51 @@ def test_the_script_has_no_inputs_no_admin_check_and_no_stream_output():
 
 # --- Change events -----------------------------------------------------------
 
-def stale_helpers(source):
-    slurm, _, _ = fake_slurm_client(snapshot())
-    return load(
-        source, ['mark_cluster_check_stale'] + (
-            ['cluster_unreachable'] if source == RUN_WORKFLOW else []),
-        SlurmClient=slurm, constants=SimpleNamespace(slurm_env=slurm_env),
-        ssh_recovery=ssh_recovery)
+CLUSTER_SCRIPTS = [RUN_WORKFLOW, BATCHED]
+CLUSTER_IDS = ['run_workflow', 'batched']
 
 
-@pytest.mark.parametrize('source', [RUN_WORKFLOW, INIT],
-                         ids=['run_workflow', 'init'])
-def test_a_change_event_marks_the_stored_check_stale(source, tracking_db):
-    namespace = stale_helpers(source)
+def test_a_change_event_marks_the_stored_check_stale(tracking_db):
+    """Core's helper, as the scripts call it (core tests the details)."""
     status, _, _ = status_script(snapshot())
     status['check_and_store']()
     with reading(tracking_db) as session:
         assert not database.read_cluster_snapshot(session).stale
-    namespace['mark_cluster_check_stale']('a version was installed')
+    assert CoreSlurmClient.mark_cluster_check_stale('a version was installed')
     with reading(tracking_db) as session:
         stored = database.read_cluster_snapshot(session)
     assert stored.stale
     assert stored.reachable  # the last answer stays readable
 
 
-@pytest.mark.parametrize('source', [RUN_WORKFLOW, INIT],
-                         ids=['run_workflow', 'init'])
-def test_marking_never_raises(source, monkeypatch, tmp_path, caplog):
-    namespace = stale_helpers(source)
-    # A database that cannot be opened (a directory), not a missing driver.
-    monkeypatch.setenv(slurm_env.SQLALCHEMY_URL,
-                       f"sqlite:///{tmp_path.as_posix()}")
-    with caplog.at_level(logging.WARNING, logger='cluster-status-test'):
-        namespace['mark_cluster_check_stale']('the database is down')
-    assert 'Could not mark the cluster check stale' in caplog.text
-    assert database.EngineManager._engine is None
-    monkeypatch.delenv(slurm_env.SQLALCHEMY_URL)
-    namespace['mark_cluster_check_stale']('no database configured')
+@pytest.mark.parametrize('script', [STATUS, RUN_WORKFLOW, BATCHED, INIT],
+                         ids=['status', 'run_workflow', 'batched', 'init'])
+def test_scripts_do_not_keep_their_own_copy_of_the_core_helpers(script):
+    text = script.read_text(encoding='utf-8')
+    for copy in ('def mark_cluster_check_stale', 'def tracking_database_url',
+                 'mark_cluster_snapshot_stale', 'sqlalchemy_url',
+                 'SQLALCHEMY_URL'):
+        # The status script's message names the setting it needs.
+        if script == STATUS and copy.lower() == 'sqlalchemy_url':
+            continue
+        assert copy not in text, copy
 
 
-def test_run_workflow_tells_an_unreachable_cluster_from_other_errors():
-    unreachable = stale_helpers(RUN_WORKFLOW)['cluster_unreachable']
+@pytest.mark.parametrize('script', CLUSTER_SCRIPTS, ids=CLUSTER_IDS)
+def test_run_workflow_tells_an_unreachable_cluster_from_other_errors(script):
+    unreachable = load(
+        script, ['cluster_unreachable'],
+        ssh_recovery=ssh_recovery)['cluster_unreachable']
     assert unreachable(ssh_recovery.SSHRecoveryTimeout('no answer'))
     assert unreachable(ConnectionResetError('lost'))
     assert not unreachable(ValueError('bad input'))
     assert not unreachable(PermissionError('not yours'))
 
 
-def test_run_workflow_marks_the_check_stale_when_the_start_cannot_connect():
-    tree = ast.parse(RUN_WORKFLOW.read_text(encoding='utf-8'))
+@pytest.mark.parametrize('script', CLUSTER_SCRIPTS, ids=CLUSTER_IDS)
+def test_run_workflow_marks_the_check_stale_when_the_start_cannot_connect(
+        script):
+    tree = ast.parse(script.read_text(encoding='utf-8'))
     main = next(node for node in tree.body if isinstance(node, ast.If)
                 and ast.unparse(node.test) == "__name__ == '__main__'")
     handlers = [node for node in ast.walk(main)
@@ -277,11 +283,11 @@ def test_run_workflow_marks_the_check_stale_when_the_start_cannot_connect():
     assert len(handlers) == 1
     text = ast.unparse(handlers[0])
     assert 'cluster_unreachable' in text
-    assert 'mark_cluster_check_stale' in text
+    assert 'SlurmClient.mark_cluster_check_stale(' in text
     assert text.rstrip().endswith('raise')
 
 
 def test_init_marks_the_check_stale_after_submitting_the_images():
     text = INIT.read_text(encoding='utf-8')
     submit = text.index('slurmClient.setup_container_images(')
-    assert text.index('mark_cluster_check_stale(', submit) > submit
+    assert text.index('SlurmClient.mark_cluster_check_stale(', submit) > submit
