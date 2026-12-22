@@ -26,7 +26,8 @@ from typing import Optional
 import omero
 import omero.scripts as omscripts
 from biomero import SlurmClient, constants
-from biomero.database import EngineHolder, EngineManager, store_cluster_snapshot
+from biomero.database import (
+    EngineHolder, EngineManager, store_cluster_snapshot)
 
 # Version constant for easy version management
 VERSION = "2.9.0"
@@ -130,4 +131,11 @@ if __name__ == "__main__":
                                 os.path.join(LOGDIR, "biomero.log"),
                                 maxBytes=500000000, backupCount=9)
                         ])
+    # One check runs every interval: keep the library chatter out of the log.
+    for noisy in ('omero.gateway.utils', 'omero.gateway', 'omero.client',
+                  'paramiko.transport', 'paramiko.sftp', 'urllib3',
+                  'requests', 'requests_cache', 'invoke', 'fabric'):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+    logging.getLogger('Ice').setLevel(logging.ERROR)
+    logging.getLogger('ZeroC').setLevel(logging.ERROR)
     runScript()

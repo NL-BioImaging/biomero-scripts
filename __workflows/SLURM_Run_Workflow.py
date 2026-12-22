@@ -129,9 +129,12 @@ def mark_cluster_check_stale(reason: str, configfile: str = '') -> None:
         finally:
             EngineManager.release(holder)
         logger.info(f"Marked the stored cluster check stale: {reason}")
+    except ImportError:
+        logger.debug("Core has no cluster check; nothing to mark stale")
     except Exception as error:
         logger.warning(f"Could not mark the cluster check stale "
                        f"({reason}): {error!r}")
+
 
 # Check if importer is enabled via environment variable
 IMPORTER_ENABLED = os.getenv("IMPORTER_ENABLED", "false").lower() == "true"
