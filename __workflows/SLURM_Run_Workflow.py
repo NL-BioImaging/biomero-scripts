@@ -101,41 +101,6 @@ def cluster_unreachable(error: BaseException) -> bool:
             or ssh_recovery.is_transient(error))
 
 
-def mark_cluster_check_stale(reason: str, configfile: str = '') -> None:
-    """Mark the stored cluster check stale after a change event.
-
-    The next status read then starts one new check instead of waiting for
-    the interval (``[SLURM] cluster_check_interval``). Best effort: it never
-    raises, and does nothing when core has no cluster check or no tracking
-    database is configured.
-
-    Args:
-        reason (str): What changed, for the log.
-        configfile (str): Optional path of an extra configuration file.
-    """
-    try:
-        from biomero.database import (
-            EngineHolder, EngineManager, mark_cluster_snapshot_stale)
-        url = os.getenv(constants.slurm_env.SQLALCHEMY_URL)
-        if not url:
-            url = SlurmClient.load_config(configfile).get(
-                "ANALYTICS", "sqlalchemy_url", fallback=None)
-        if not url:
-            return
-        holder = EngineHolder()
-        EngineManager.acquire(holder, sqlalchemy_url=url)
-        try:
-            mark_cluster_snapshot_stale(EngineManager.get_session())
-        finally:
-            EngineManager.release(holder)
-        logger.info(f"Marked the stored cluster check stale: {reason}")
-    except ImportError:
-        logger.debug("Core has no cluster check; nothing to mark stale")
-    except Exception as error:
-        logger.warning(f"Could not mark the cluster check stale "
-                       f"({reason}): {error!r}")
-
-
 # Check if importer is enabled via environment variable
 IMPORTER_ENABLED = os.getenv("IMPORTER_ENABLED", "false").lower() == "true"
 SHALLOW_ZARR_ENABLED = (
@@ -3612,6 +3577,6 @@ if __name__ == '__main__':
         # A start that fails because the cluster cannot be reached is a
         # change event: the next status read makes a fresh check.
         if cluster_unreachable(start_error):
-            mark_cluster_check_stale("a workflow start could not reach "
-                                     "the cluster")
+            SlurmClient.mark_cluster_check_stale(
+                "a workflow start could not reach the cluster")
         raise

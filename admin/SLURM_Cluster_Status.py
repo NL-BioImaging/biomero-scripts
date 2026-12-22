@@ -21,11 +21,10 @@ unreachable cluster is a stored result, not an error.
 import logging
 import logging.handlers
 import os
-from typing import Optional
 
 import omero
 import omero.scripts as omscripts
-from biomero import SlurmClient, constants
+from biomero import SlurmClient
 from biomero.database import (
     EngineHolder, EngineManager, store_cluster_snapshot)
 
@@ -33,26 +32,6 @@ from biomero.database import (
 VERSION = "2.9.0"
 
 logger = logging.getLogger(__name__)
-
-
-def tracking_database_url(configfile: str = '') -> Optional[str]:
-    """Return the tracking database URL, as the client resolves it.
-
-    A config-only client does not keep the URL, so it is read here with the
-    same precedence: the environment variable, then ``[ANALYTICS]
-    sqlalchemy_url``.
-
-    Args:
-        configfile (str): Optional path of an extra configuration file.
-
-    Returns:
-        Optional[str]: The URL, or None when none is configured.
-    """
-    url = os.getenv(constants.slurm_env.SQLALCHEMY_URL)
-    if url:
-        return url
-    configs = SlurmClient.load_config(configfile)
-    return configs.get("ANALYTICS", "sqlalchemy_url", fallback=None) or None
 
 
 def check_and_store(configfile: str = '') -> None:
@@ -68,7 +47,7 @@ def check_and_store(configfile: str = '') -> None:
     Raises:
         ValueError: If no tracking database URL is configured.
     """
-    url = tracking_database_url(configfile)
+    url = SlurmClient.read_tracking_database_url(configfile)
     if not url:
         raise ValueError(
             "No tracking database: set SQLALCHEMY_URL or [ANALYTICS] "

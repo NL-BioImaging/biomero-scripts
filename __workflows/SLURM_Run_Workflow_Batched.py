@@ -50,7 +50,7 @@ from omero.rtypes import rstring, unwrap, rlong, rlist, robject
 from omero.gateway import BlitzGateway
 import omero.util.script_utils as script_utils
 import omero.scripts as omscripts
-from biomero import SlurmClient, constants
+from biomero import SlurmClient, constants, ssh_recovery
 from biomero.detached import detached_mode_enabled
 import logging
 from itertools import islice
@@ -80,6 +80,20 @@ VERSION = "2.9.0"
 # Ping interval of the OMERO session keepalive; stays well below OMERO's
 # default 10-minute session timeout.
 SCRIPT_CLIENT_KEEPALIVE_SECONDS = 60
+
+
+def cluster_unreachable(error: BaseException) -> bool:
+    """Tell whether an error means the Slurm cluster could not be reached.
+
+    Args:
+        error (BaseException): The error that ended the script.
+
+    Returns:
+        bool: True for a connection that did not recover in time or a lost
+            connection; False for anything else.
+    """
+    return (isinstance(error, ssh_recovery.SSHRecoveryTimeout)
+            or ssh_recovery.is_transient(error))
 
 
 def enable_script_client_keepalive(
@@ -1140,4 +1154,12 @@ if __name__ == '__main__':
     logging.getLogger('Ice').setLevel(logging.ERROR)
     logging.getLogger('ZeroC').setLevel(logging.ERROR)
 
-    runScript()
+    try:
+        runScript()
+    except Exception as start_error:
+        # A start that fails because the cluster cannot be reached is a
+        # change event: the next status read makes a fresh check.
+        if cluster_unreachable(start_error):
+            SlurmClient.mark_cluster_check_stale(
+                "a batched workflow start could not reach the cluster")
+        raise
