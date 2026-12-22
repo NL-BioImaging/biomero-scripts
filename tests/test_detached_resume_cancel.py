@@ -1268,3 +1268,20 @@ def test_the_added_sentence_follows_a_sentence_break(
         r'The import of the results was stopped; results already imported '
         r'or queued for import stay in OMERO\.')
     assert banner.findall(message) == [IMPORT_STOPPED]
+
+
+@pytest.mark.skipif(not SOURCE_BREAKS_SENTENCES,
+                    reason='needs a source that breaks the sentence')
+@needs_core_cancelled
+def test_every_added_sentence_follows_a_sentence_break(tracker, workflow_id):
+    """Job ended, job not cancelled: each joins the reason's full stop."""
+    ended = add_task(tracker, workflow_id, WORKFLOW, [42], 'RUNNING')
+    open_ = add_task(tracker, workflow_id, WORKFLOW, [43], 'RUNNING')
+
+    message, _ = abort_with_states(
+        tracker, workflow_id, [ended, open_], {42: 'COMPLETED'})
+
+    assert message.startswith(
+        'Cancelled: asked. Slurm job 42 had already ended (COMPLETED); '
+        'its results were not imported. Slurm jobs [43] could not be '
+        'cancelled; cancel them manually.')
