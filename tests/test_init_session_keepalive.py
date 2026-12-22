@@ -244,11 +244,7 @@ def load_init_script(clock, events, rebuild_seconds, inputs, admin=True,
         rstring=lambda value: value,
         unwrap=lambda value: value,
         BlitzGateway=Mock(return_value=FakeGateway(session, admin)),
-        SlurmClient=SimpleNamespace(
-            from_config=from_config,
-            # Core's best-effort change event; Init calls it after submitting.
-            mark_cluster_check_stale=lambda reason, configfile="": events.append(
-                ("SlurmClient.mark_cluster_check_stale", reason)) or True),
+        SlurmClient=SimpleNamespace(from_config=from_config),
         constants=biomero_constants,
         WorkflowTracker=Mock(return_value=tracker_context),
         detached_mode_enabled=lambda: False,

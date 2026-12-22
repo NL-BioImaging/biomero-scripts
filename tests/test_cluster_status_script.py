@@ -284,10 +284,16 @@ def test_run_workflow_marks_the_check_stale_when_the_start_cannot_connect(
     text = ast.unparse(handlers[0])
     assert 'cluster_unreachable' in text
     assert 'SlurmClient.mark_cluster_check_stale(' in text
+    # A core before the cluster check has no helper: guarded, so the original
+    # error is not replaced by an AttributeError.
+    assert "hasattr(SlurmClient, 'mark_cluster_check_stale')" in text
     assert text.rstrip().endswith('raise')
 
 
 def test_init_marks_the_check_stale_after_submitting_the_images():
     text = INIT.read_text(encoding='utf-8')
     submit = text.index('slurmClient.setup_container_images(')
-    assert text.index('SlurmClient.mark_cluster_check_stale(', submit) > submit
+    call = text.index('SlurmClient.mark_cluster_check_stale(', submit)
+    assert call > submit
+    assert 'hasattr(SlurmClient, "mark_cluster_check_stale")' in text[
+        submit:call]
