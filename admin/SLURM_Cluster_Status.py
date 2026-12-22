@@ -78,8 +78,8 @@ def runScript() -> None:
         need to run it. Running it by hand only refreshes the stored check
         that the Run Workflow page shows.
         """,
-        # No dynamic namespace: it makes OMERO run the script once more, as a
-        # parameter job, before every run, and that job leaves a stdout and
+        # No dynamic namespace: it can make OMERO run the script once more, as a
+        # parameter job, before a run, and that job leaves a stdout and
         # a stderr file (the ParseExit trace) for each check. The script has
         # no inputs to compute, so OMERO parses it once, at upload.
         version=VERSION,
