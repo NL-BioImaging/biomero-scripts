@@ -188,6 +188,13 @@ def test_database_url_comes_from_the_environment_then_the_ini(monkeypatch):
     assert url() == 'sqlite:///from-env.db'
 
 
+def test_releases_the_database_engine(tracking_db):
+    namespace, _, _ = status_script(snapshot())
+    namespace['check_and_store']()
+    assert database.EngineManager._engine is None
+    assert len(database.EngineManager._holders) == 0
+
+
 def test_prints_nothing_on_success(tracking_db, capsys):
     namespace, _, _ = status_script(snapshot())
     namespace['check_and_store']()
@@ -240,11 +247,15 @@ def test_a_change_event_marks_the_stored_check_stale(source, tracking_db):
 
 @pytest.mark.parametrize('source', [RUN_WORKFLOW, INIT],
                          ids=['run_workflow', 'init'])
-def test_marking_never_raises(source, monkeypatch):
+def test_marking_never_raises(source, monkeypatch, tmp_path, caplog):
     namespace = stale_helpers(source)
+    # A database that cannot be opened (a directory), not a missing driver.
     monkeypatch.setenv(slurm_env.SQLALCHEMY_URL,
-                       'postgresql://nobody@127.0.0.1:1/none')
-    namespace['mark_cluster_check_stale']('the database is down')
+                       f"sqlite:///{tmp_path.as_posix()}")
+    with caplog.at_level(logging.WARNING, logger='cluster-status-test'):
+        namespace['mark_cluster_check_stale']('the database is down')
+    assert 'Could not mark the cluster check stale' in caplog.text
+    assert database.EngineManager._engine is None
     monkeypatch.delenv(slurm_env.SQLALCHEMY_URL)
     namespace['mark_cluster_check_stale']('no database configured')
 
