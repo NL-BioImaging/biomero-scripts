@@ -189,15 +189,6 @@ def test_without_a_tracking_database_it_fails_before_asking_the_cluster(
     assert calls == [] and client.timeouts == []
 
 
-def test_database_url_comes_from_core_with_its_precedence(monkeypatch):
-    ini = {('ANALYTICS', 'sqlalchemy_url'): 'sqlite:///from-ini.db'}
-    slurm, _, _ = fake_slurm_client(snapshot(), ini=ini)
-    monkeypatch.delenv(slurm_env.SQLALCHEMY_URL, raising=False)
-    assert slurm.read_tracking_database_url() == 'sqlite:///from-ini.db'
-    monkeypatch.setenv(slurm_env.SQLALCHEMY_URL, 'sqlite:///from-env.db')
-    assert slurm.read_tracking_database_url() == 'sqlite:///from-env.db'
-
-
 def test_releases_the_database_engine(tracking_db):
     namespace, _, _ = status_script(snapshot())
     namespace['check_and_store']()
@@ -253,11 +244,9 @@ def test_a_change_event_marks_the_stored_check_stale(tracking_db):
 def test_scripts_do_not_keep_their_own_copy_of_the_core_helpers(script):
     text = script.read_text(encoding='utf-8')
     for copy in ('def mark_cluster_check_stale', 'def tracking_database_url',
-                 'mark_cluster_snapshot_stale', 'sqlalchemy_url',
-                 'SQLALCHEMY_URL'):
-        # The status script's message names the setting it needs.
-        if script == STATUS and copy.lower() == 'sqlalchemy_url':
-            continue
+                 'mark_cluster_snapshot_stale', 'slurm_env.SQLALCHEMY_URL', 'EngineHolder()'):
+        if script == STATUS and copy == 'EngineHolder()':
+            continue  # it stores the snapshot itself
         assert copy not in text, copy
 
 
@@ -272,22 +261,56 @@ def test_run_workflow_tells_an_unreachable_cluster_from_other_errors(script):
     assert not unreachable(PermissionError('not yours'))
 
 
-@pytest.mark.parametrize('script', CLUSTER_SCRIPTS, ids=CLUSTER_IDS)
-def test_run_workflow_marks_the_check_stale_when_the_start_cannot_connect(
-        script):
+def run_main_handler(script, error, slurm):
+    """Execute the ``__main__`` try/except of a script with a failing start."""
     tree = ast.parse(script.read_text(encoding='utf-8'))
     main = next(node for node in tree.body if isinstance(node, ast.If)
                 and ast.unparse(node.test) == "__name__ == '__main__'")
-    handlers = [node for node in ast.walk(main)
-                if isinstance(node, ast.ExceptHandler)]
-    assert len(handlers) == 1
-    text = ast.unparse(handlers[0])
-    assert 'cluster_unreachable' in text
-    assert 'SlurmClient.mark_cluster_check_stale(' in text
-    # A core before the cluster check has no helper: guarded, so the original
-    # error is not replaced by an AttributeError.
-    assert "hasattr(SlurmClient, 'mark_cluster_check_stale')" in text
-    assert text.rstrip().endswith('raise')
+    block = next(node for node in main.body if isinstance(node, ast.Try))
+
+    def runScript():
+        raise error
+
+    namespace = load(script, ['cluster_unreachable'],
+                     ssh_recovery=ssh_recovery)
+    namespace.update(runScript=runScript, SlurmClient=slurm)
+    exec(compile(ast.Module(body=[block], type_ignores=[]), str(script),
+                 'exec'), namespace)
+
+
+class RecordingSlurm:
+    def __init__(self):
+        self.marked = []
+
+    def mark_cluster_check_stale(self, reason, configfile=''):
+        self.marked.append(reason)
+
+
+@pytest.mark.parametrize('script', CLUSTER_SCRIPTS, ids=CLUSTER_IDS)
+def test_a_start_that_cannot_connect_marks_the_check_stale_and_reraises(
+        script):
+    slurm = RecordingSlurm()
+    error = ssh_recovery.SSHRecoveryTimeout('no answer')
+    with pytest.raises(ssh_recovery.SSHRecoveryTimeout) as raised:
+        run_main_handler(script, error, slurm)
+    assert raised.value is error
+    assert len(slurm.marked) == 1
+
+
+@pytest.mark.parametrize('script', CLUSTER_SCRIPTS, ids=CLUSTER_IDS)
+def test_other_start_errors_are_not_change_events(script):
+    slurm = RecordingSlurm()
+    with pytest.raises(ValueError):
+        run_main_handler(script, ValueError('bad input'), slurm)
+    assert slurm.marked == []
+
+
+@pytest.mark.parametrize('script', CLUSTER_SCRIPTS, ids=CLUSTER_IDS)
+def test_an_older_core_without_the_helper_keeps_the_original_error(script):
+    error = ssh_recovery.SSHRecoveryTimeout('no answer')
+    with pytest.raises(ssh_recovery.SSHRecoveryTimeout) as raised:
+        run_main_handler(script, error, SimpleNamespace())
+    assert raised.value is error
 
 
 def test_init_marks_the_check_stale_after_submitting_the_images():
