@@ -167,7 +167,7 @@ LAUNCHER_EMAIL = "email"
 LAUNCHER_USE_ZARR_FORMAT = "use_zarr_format"
 LAUNCHER_OME_ZARR_VERSION = "ome_zarr_version"
 LAUNCHER_ROI_LABEL_PATTERN = "roi_label_pattern"
-VERSION = "2.10.0b5"
+VERSION = "2.10.0b6"
 # Ping interval of the OMERO session keepalive; stays well below OMERO's
 # default 10-minute session timeout.
 SCRIPT_CLIENT_KEEPALIVE_SECONDS = 60

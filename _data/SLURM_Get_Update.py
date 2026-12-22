@@ -54,7 +54,7 @@ import os
 import sys
 
 # Version constant for easy version management
-VERSION = "2.10.0b5"
+VERSION = "2.10.0b6"
 
 logger = logging.getLogger(__name__)
 
