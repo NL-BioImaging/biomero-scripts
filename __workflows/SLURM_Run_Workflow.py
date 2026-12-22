@@ -87,6 +87,21 @@ from biomero_schema.zarr import CanonicalInput
 
 logger = logging.getLogger(__name__)
 
+
+def cluster_unreachable(error: BaseException) -> bool:
+    """Tell whether an error means the Slurm cluster could not be reached.
+
+    Args:
+        error (BaseException): The error that ended the script.
+
+    Returns:
+        bool: True for a connection that did not recover in time or a lost
+            connection; False for anything else.
+    """
+    return (isinstance(error, ssh_recovery.SSHRecoveryTimeout)
+            or ssh_recovery.is_transient(error))
+
+
 # Check if importer is enabled via environment variable
 IMPORTER_ENABLED = os.getenv("IMPORTER_ENABLED", "false").lower() == "true"
 SHALLOW_ZARR_ENABLED = (
@@ -3714,4 +3729,15 @@ if __name__ == '__main__':
     logging.getLogger('Ice').setLevel(logging.ERROR)
     logging.getLogger('ZeroC').setLevel(logging.ERROR)
 
-    runScript()
+    try:
+        runScript()
+    except Exception as start_error:
+        # A start that fails because the cluster cannot be reached is a
+        # change event: the next status read makes a fresh check.
+        # (core before the cluster check has no such helper; remove the
+        # guard when the minimum core has biomero#190)
+        if (cluster_unreachable(start_error)
+                and hasattr(SlurmClient, "mark_cluster_check_stale")):
+            SlurmClient.mark_cluster_check_stale(
+                "a workflow start could not reach the cluster")
+        raise
