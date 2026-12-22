@@ -3576,7 +3576,9 @@ if __name__ == '__main__':
     except Exception as start_error:
         # A start that fails because the cluster cannot be reached is a
         # change event: the next status read makes a fresh check.
-        if cluster_unreachable(start_error):
+        # (core before the cluster check has no such helper)
+        if (cluster_unreachable(start_error)
+                and hasattr(SlurmClient, "mark_cluster_check_stale")):
             SlurmClient.mark_cluster_check_stale(
                 "a workflow start could not reach the cluster")
         raise
