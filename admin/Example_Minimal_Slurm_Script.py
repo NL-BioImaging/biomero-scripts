@@ -66,7 +66,7 @@ _SOTHER = "Run_Other_Command"
 _SCMD = "Linux_Command"
 _DEFAULT_SCMD = "ls -la"
 
-VERSION = "2.10.0b6"
+VERSION = "2.10.0b7"
 
 
 def runScript():
