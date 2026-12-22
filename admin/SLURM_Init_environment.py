@@ -924,6 +924,14 @@ def runScript():
                     # 4. Submit one bounded workflow + converter image array.
                     image_array_id = slurmClient.setup_container_images(
                         extra_image_specs=converter_specs)
+                    # The installed workflow versions are about to change:
+                    # the stored cluster check must show them soon.
+                    # (older core has no helper; remove the guard when the
+                    # minimum core has biomero#190)
+                    if hasattr(SlurmClient, "mark_cluster_check_stale"):
+                        SlurmClient.mark_cluster_check_stale(
+                            "Slurm Init submitted the workflow images",
+                            configfile)
 
                     # 5. Start the analytics views, rebuilding them when allowed
                     reset_tables, rebuild_note = choose_view_reset(
