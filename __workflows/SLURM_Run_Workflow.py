@@ -1609,6 +1609,26 @@ def close_cancelled_task(tracker: Any, task: Task, jobs_cancelled: bool,
     tracker.fail_task(task.id, reason)
 
 
+def add_sentence(reason: str, sentence: str) -> str:
+    """Append a sentence to a cancel reason, ending the reason's own first.
+
+    The reason is typed by the user and may end without punctuation ("Admin
+    stops the import"); the sentence is added after a full stop then. The
+    sentence itself is never changed: OMERO.biomero matches it exactly.
+
+    Args:
+        reason (str): The reason so far.
+        sentence (str): The sentence to add, without leading space.
+
+    Returns:
+        str: The reason, a sentence break if it had none, and the sentence.
+    """
+    reason = reason.rstrip()
+    if reason and reason[-1] not in '.!?':
+        reason += '.'
+    return f"{reason} {sentence}"
+
+
 def cancel_workflow_run(slurmClient: SlurmClient,
                         wf_id: UUID,
                         reason: str,
@@ -1649,9 +1669,10 @@ def cancel_workflow_run(slurmClient: SlurmClient,
         # are unknown: only the operator can look for them.
         logger.error(f"Could not read the tasks of workflow {wf_id}: {e}",
                      exc_info=True)
-        reason += (f" The tasks and Slurm jobs of workflow {wf_id} are "
-                   f"unknown because its tasks could not be read; check "
-                   f"Slurm for its jobs and cancel them manually.")
+        reason = add_sentence(
+            reason, f"The tasks and Slurm jobs of workflow {wf_id} are "
+                    f"unknown because its tasks could not be read; check "
+                    f"Slurm for its jobs and cancel them manually.")
         tracker.fail_workflow(wf_id, reason)
         return f"{UI_messages}{reason}"
     slurm_job_ids = [
@@ -1673,21 +1694,24 @@ def cancel_workflow_run(slurmClient: SlurmClient,
         logger.error(f"Could not cancel Slurm jobs {slurm_job_ids} of "
                      f"workflow {wf_id}: {e}", exc_info=True)
     for job_id, state in ended_states.items():
-        reason += (f" Slurm job {job_id} had already ended "
-                   f"({SlurmJob.state_name(state)}); its results were not "
-                   f"imported.")
+        reason = add_sentence(
+            reason, f"Slurm job {job_id} had already ended "
+                    f"({SlurmJob.state_name(state)}); its results were not "
+                    f"imported.")
     unconfirmed_job_ids = [job_id for job_id in slurm_job_ids
                            if job_id not in ended_states]
     if not jobs_cancelled and unconfirmed_job_ids:
-        reason += (f" Slurm jobs {unconfirmed_job_ids} could not be "
-                   f"cancelled; cancel them manually.")
+        reason = add_sentence(
+            reason, f"Slurm jobs {unconfirmed_job_ids} could not be "
+                    f"cancelled; cancel them manually.")
     if any(task.task_name in IMPORT_SCRIPTS for task in open_tasks):
         # The import script is stopped where it is; its orders to the
         # importer are not withdrawn.
         logger.info(f"Workflow {wf_id} was aborted during the import of "
                     f"its results; imported and queued results stay in OMERO")
-        reason += (" The import of the results was stopped; results already "
-                   "imported or queued for import stay in OMERO.")
+        reason = add_sentence(
+            reason, "The import of the results was stopped; results already "
+                    "imported or queued for import stay in OMERO.")
     for task in open_tasks:
         close_cancelled_task(
             tracker, task, jobs_cancelled, ended_states, reason)
