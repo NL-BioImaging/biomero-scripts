@@ -29,7 +29,7 @@ from biomero.database import (
     EngineHolder, EngineManager, store_cluster_snapshot)
 
 # Version constant for easy version management
-VERSION = "2.10.0b7"
+VERSION = "2.10.0b8"
 
 logger = logging.getLogger(__name__)
 

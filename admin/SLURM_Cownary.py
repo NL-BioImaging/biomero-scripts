@@ -21,7 +21,7 @@ from omero.rtypes import rstring
 
 logger = logging.getLogger(__name__)
 
-VERSION = "2.10.0b7"
+VERSION = "2.10.0b8"
 
 _LOLCOW_IMAGE = "docker://godlovedc/lolcow"
 _COWNARY_SBATCH_COMMAND = (
