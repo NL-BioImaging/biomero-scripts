@@ -54,6 +54,7 @@ def load_functions():
         "_write_result_import_json", "_sync_result_import_directory",
         "_sync_result_import_fd",
         "_process_importer_workflow_locked", "_skip_import_without_images",
+        "UserError",
     }
     tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
     body = [node for node in tree.body
