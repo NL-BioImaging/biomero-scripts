@@ -215,6 +215,20 @@ def test_a_failed_step_fails_the_task_with_the_fixed_message(
     assert result.client.closed
 
 
+def test_a_failed_import_still_removes_the_local_files():
+    result = run(fail={'upload_contents_to_omero': RuntimeError(SECRET)})
+
+    assert 'cleanup_tmp_files_locally' in result.calls
+
+
+def test_a_failed_import_keeps_the_local_files_when_cleanup_is_off():
+    result = run(fail={'upload_contents_to_omero': RuntimeError(SECRET)},
+                 cleanup=False)
+
+    assert 'cleanup_tmp_files_locally' not in result.calls
+    assert result.message.startswith(f'FAILED: {SENTENCE}')
+
+
 @pytest.mark.parametrize('fail, slurm_fail', FAILING_STEPS)
 def test_the_log_holds_the_error_and_its_traceback(fail, slurm_fail, caplog):
     with caplog.at_level(logging.DEBUG):
