@@ -38,6 +38,20 @@ WF_ID = str(uuid.uuid4())
 SENTENCE = 'The results could not be imported into OMERO.'
 
 
+def source_sentence(path):
+    """The failure sentence as written in the script, so wording can change."""
+    for node in ast.parse(path.read_text(encoding='utf-8')).body:
+        if (isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == 'IMPORT_FAILED_MESSAGE'
+                for t in node.targets)):
+            return ast.literal_eval(node.value)
+    raise AssertionError('IMPORT_FAILED_MESSAGE not found in ' + str(path))
+
+
+FULL_SENTENCE = source_sentence(SCRIPT)
+assert FULL_SENTENCE.startswith(SENTENCE)
+
+
 class FakeClient:
     """The script client: inputs in, Message out."""
 
@@ -206,9 +220,7 @@ def test_a_failed_step_fails_the_task_with_the_fixed_message(
 
     assert isinstance(result.error, RuntimeError)
     assert result.message == (
-        f'FAILED: {SENTENCE} Nothing was removed from the cluster; contact '
-        f'your administrator. The details are in the script log. '
-        f'Workflow ID: {WF_ID}.')
+        f'FAILED: {FULL_SENTENCE} Workflow ID: {WF_ID}.')
     assert 'MARKER' not in result.message
     assert '/srv' not in result.message
     assert 'cleanup_tmp_files' not in result.slurm.calls

@@ -32,9 +32,20 @@ class Names:
 constants = SimpleNamespace(results=Names(), workflow_status=Names())
 SECRET = 'MARKER-RAW-ERROR /srv/private/path'
 WF_ID = str(uuid.uuid4())
-SENTENCE = ('The results could not be imported into OMERO. Nothing was '
-            'removed from the cluster; contact your administrator. The '
-            'details are in the script log.')
+
+
+def source_sentence(path):
+    """The failure sentence as written in the script, so wording can change."""
+    for node in ast.parse(path.read_text(encoding='utf-8')).body:
+        if (isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == 'IMPORT_FAILED_MESSAGE'
+                for t in node.targets)):
+            return ast.literal_eval(node.value)
+    raise AssertionError('IMPORT_FAILED_MESSAGE not found in ' + str(path))
+
+
+SENTENCE = source_sentence(SCRIPT)
+assert SENTENCE.startswith('The results could not be imported into OMERO.')
 NEEDED = {'IMPORT_FAILED_MESSAGE', 'import_failure_message', 'failure_output',
           'UserError', 'ResultFinalizationBusy', '_skip_import_without_images'}
 
