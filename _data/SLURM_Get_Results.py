@@ -2127,6 +2127,31 @@ def extract_workflow_uuid_from_log_file(
         return None
 
 
+IMPORT_FAILED_MESSAGE = (
+    "The results could not be imported into OMERO. Nothing was removed from "
+    "the cluster; contact your administrator. The details are in the script "
+    "log.")
+LOG_NOT_UPLOADED_NOTE = "job log not uploaded; see the script log"
+CLEANUP_FAILED_NOTE = (
+    "temporary files on the cluster were not removed; see the script log")
+
+
+def import_failure_message(wf_id) -> str:
+    """Return the Message output for a failed import.
+
+    The exception text and traceback stay in the script log; the user gets a
+    fixed sentence and the workflow ID, when known.
+
+    Args:
+        wf_id: The workflow ID, when it was resolved.
+
+    Returns:
+        str: ``FAILED:`` and the fixed sentence, then the workflow ID.
+    """
+    text = f"FAILED: {IMPORT_FAILED_MESSAGE}"
+    return f"{text} Workflow ID: {wf_id}." if wf_id else text
+
+
 def runScript() -> None:
     """Main entry point of the script: build the UI and import the results.
 
@@ -2340,11 +2365,12 @@ def runScript() -> None:
             authorsInstitutions=[[1]]
         )
 
+        message = ""
+        wf_id = None
         try:
             scriptParams = client.getInputs(unwrap=True)
             conn = BlitzGateway(client_obj=client)
 
-            message = ""
             logger.info(f"Get Results: {scriptParams}\n")
             
             # Get task_id if provided for status updates
@@ -2426,9 +2452,17 @@ def runScript() -> None:
                         client, conn, slurmClient, slurm_job_id, wf_id)
 
                     # Upload logfile to Omero as Original File
-                    message = upload_log_to_omero(
-                        client, conn, message,
-                        slurm_job_id, _log_targets, log_file, wf_id=wf_id)
+                    # The job log is a courtesy copy: failing to attach it
+                    # must not stop the import of the results.
+                    try:
+                        message = upload_log_to_omero(
+                            client, conn, message,
+                            slurm_job_id, _log_targets, log_file, wf_id=wf_id)
+                    except Exception:
+                        logger.warning(
+                            "Could not upload the job log to OMERO",
+                            exc_info=True)
+                        message += f"\nWarning: {LOG_NOT_UPLOADED_NOTE}."
 
                     # Read file for data location
                     data_location = slurmClient.extract_data_location_from_log(
@@ -2452,8 +2486,11 @@ def runScript() -> None:
                         zip_result = slurmClient.zip_data_on_slurm_server(
                             data_location, filename)
                         if not zip_result.ok:
-                            message += "\nFailed to zip data on Slurm."
-                            logger.warning(f"{message}, {zip_result.stderr}")
+                            logger.error(
+                                f"Failed to zip data on Slurm: "
+                                f"{zip_result.stderr}")
+                            raise RuntimeError(
+                                f"Failed to zip data on Slurm at {data_location}")
                         else:
                             message += "\nSuccesfully zipped data on Slurm."
                             logger.info(f"{message}")
@@ -2633,18 +2670,29 @@ def runScript() -> None:
 
                             # Only cleanup if Cleanup? is True
                             if unwrap(client.getInput(constants.CLEANUP)):
-                                clean_result = slurmClient.cleanup_tmp_files(
-                                    slurm_job_id,
-                                    filename,
-                                    data_location)
-                                message += "\nSuccesfully cleaned up tmp files on SLURM"
-                                logger.info(message)
-                                logger.debug(clean_result)
+                                # The import is complete: a cleanup failure is a
+                                # note, not a failed import.
+                                try:
+                                    clean_result = slurmClient.cleanup_tmp_files(
+                                        slurm_job_id,
+                                        filename,
+                                        data_location)
+                                    message += "\nSuccesfully cleaned up tmp files on SLURM"
+                                    logger.info(message)
+                                    logger.debug(clean_result)
+                                except Exception:
+                                    logger.warning(
+                                        "Could not clean up temporary files "
+                                        f"on Slurm at {data_location}",
+                                        exc_info=True)
+                                    message += f"\nWarning: {CLEANUP_FAILED_NOTE}."
                             else:
                                 message += f"\nCleanup disabled: Data preserved on SLURM at {data_location}"
                                 logger.info(f"Cleanup disabled: Preserved SLURM data at {data_location}")
-                except Exception as e:
-                    message += f"\nEncountered error: {e}"
+                    else:
+                        raise RuntimeError(
+                            f"No data location found in the log of job "
+                            f"{slurm_job_id}")
                 finally:
                     if folder and log_file:
                         # Only cleanup locally if Cleanup? is True
@@ -2658,13 +2706,15 @@ def runScript() -> None:
             client.setOutput(constants.results.MESSAGE_OUTPUT,
                              rstring(str(message)))
         except Exception as e:
-            logger.error(f"Script execution failed: {e!r}", exc_info=True)
-            message += f"\nScript execution failed: {e!r}"
+            logger.error(
+                f"Script execution failed: {e!r}\nProgress so far:{message}",
+                exc_info=True)
 
-            # Set failure output and re-raise to show red X in OMERO
+            # Set failure output and re-raise to show red X in OMERO. The
+            # user gets a fixed sentence; the details stay in the log.
             try:
                 client.setOutput(constants.results.MESSAGE_OUTPUT,
-                                 rstring(f"FAILED: {message}"))
+                                 rstring(import_failure_message(wf_id)))
             except Exception:
                 pass
 
