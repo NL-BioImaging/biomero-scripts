@@ -28,7 +28,10 @@ def load_resolve_workflow_color():
                       "QUALITATIVE_COLOR_SCHEME", "ROI_COLOR_PATTERN")
                   for target in node.targets))
               or (isinstance(node, ast.FunctionDef)
-                  and node.name == "resolve_workflow_color")]
+                  and node.name == "resolve_workflow_color")
+              # Newer sources raise a ValueError subclass for text shown to
+              # the user (biomero-scripts#188).
+              or (isinstance(node, ast.ClassDef) and node.name == "UserError")]
     namespace = {"re": re, "UUID": UUID}
     exec(compile(ast.Module(body=wanted, type_ignores=[]), str(RUNNER),
                  "exec"), namespace)
