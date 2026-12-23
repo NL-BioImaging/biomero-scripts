@@ -16,10 +16,13 @@ from uuid import uuid4
 import pytest
 from invoke.exceptions import UnexpectedExit
 from invoke.runners import Result
-from omero.rtypes import rstring, unwrap
 from paramiko import SSHException
 
 from biomero import constants
+
+# omero-py is not a harness dependency: the run script only needs these two
+# helpers, and the tests pass plain strings through them.
+rstring = unwrap = lambda value: value
 
 ROOT = Path(os.environ.get('BIOMERO_SCRIPTS_ROOT', Path(__file__).parents[1]))
 RUN = ROOT / '__workflows' / 'SLURM_Run_Workflow.py'
