@@ -81,7 +81,7 @@ from typing import (Any, Callable, ContextManager, Dict, List, Optional,
                     Tuple, Union)
 import logging
 import time as timesleep
-from paramiko import SSHException
+from invoke.exceptions import UnexpectedExit
 from biomero_schema.zarr import CanonicalInput
 
 logger = logging.getLogger(__name__)
@@ -140,6 +140,25 @@ JOB_LOG_OUTPUT = "Job_Log"
 # The runner validates the color before any work starts, so a bad value fails
 # early; Labels2Rois validates it again for standalone runs.
 ROI_COLOR_PATTERN = re.compile(r"#[0-9A-F]{6}")
+
+# What the user sees when a run fails. Only text written for the user is shown
+# as is (UserError); the details stay in the activity log and biomero.log.
+# SUBMISSION_REFUSED_MESSAGE is a contract with OMERO.biomero, which recognises
+# the cluster-refused failure by this sentence (workflow_history.py,
+# workflowFailureHints.js): change them together.
+SUBMISSION_REFUSED_MESSAGE = (
+    "The cluster refused the job. Ask your administrator to check the "
+    "workflow's resource settings.")
+SUBMISSION_FAILED_MESSAGE = (
+    "The workflow could not be submitted to the cluster. Contact your "
+    "administrator if this repeats.")
+WORKFLOW_FAILED_MESSAGE = (
+    "The workflow failed. Contact your administrator if this repeats; the "
+    "details are in the script log.")
+JOB_SCRIPT_MISSING_MESSAGE = (
+    "The job script of this workflow is missing on the cluster. Ask your "
+    "administrator to run Slurm Init.")
+
 # Keys of the launcher params that only this script writes
 # (``register_detached_launcher`` via ``runScript``) and reads back
 # (``resolve_pipeline_inputs``). The Slurm-task keys of the workflow parameters
@@ -608,7 +627,7 @@ def resolve_workflow_color(color_override: Optional[str],
     color = str(color_override or "").strip().upper()
     if color:
         if not ROI_COLOR_PATTERN.fullmatch(color):
-            raise ValueError(
+            raise UserError(
                 "Workflow color must be empty or use #RRGGBB format")
         return color
     return QUALITATIVE_COLOR_SCHEME[
@@ -658,13 +677,13 @@ def validate_roi_output_request(client, conn, selected_output,
         or selected_output.get(constants.workflow.OUTPUT_NEW_SCREEN, False)
     )
     if not imports_images:
-        raise ValueError(
+        raise UserError(
             "ROI creation requires importing result images into a Dataset or Screen."
         )
 
     roi_shape = unwrap(client.getInput(constants.workflow.ROI_SHAPE)) or "Polygon"
     if roi_shape not in ("Polygon", "Mask"):
-        raise ValueError("ROI shape must be Polygon or Mask")
+        raise UserError("ROI shape must be Polygon or Mask")
 
     pattern = (unwrap(client.getInput(constants.workflow.ROI_LABEL_PATTERN))
                or "").strip()
@@ -872,6 +891,46 @@ def validate_remote_shallower_ready(slurmClient: SlurmClient,
                 "will be shallowed remotely on Slurm")
 
 
+class UserError(ValueError):
+    """A failure whose text is written for the user and is shown as is.
+
+    Any other exception stays in the log: its text can hold commands, paths
+    and the scheduler's own output, which users should not see.
+    """
+
+
+def submission_failure_message(error: BaseException) -> str:
+    """Return the sentence to show when submitting a workflow failed.
+
+    Args:
+        error: What the submission raised.
+
+    Returns:
+        str: The refused sentence when the scheduler rejected the job (core's
+            ``SUBMISSION_REJECTED_EXIT_CODE``), the generic submission
+            sentence otherwise. Neither holds the command or its output.
+    """
+    if (isinstance(error, UnexpectedExit)
+            and error.result.exited == constants.SUBMISSION_REJECTED_EXIT_CODE):
+        return SUBMISSION_REFUSED_MESSAGE
+    return SUBMISSION_FAILED_MESSAGE
+
+
+def failure_message(error: BaseException, wf_id: Optional[UUID]) -> str:
+    """Return the Message output for a failed run.
+
+    Args:
+        error: What the run raised.
+        wf_id: The workflow ID, when the run was recorded.
+
+    Returns:
+        str: The text of a ``UserError`` as is, a fixed sentence for anything
+            else, followed by the workflow ID when there is one.
+    """
+    text = str(error) if isinstance(error, UserError) else WORKFLOW_FAILED_MESSAGE
+    return f"{text} Workflow ID: {wf_id}." if wf_id else text
+
+
 def ensure_member_of_session_group(client, conn) -> None:
     """Refuse to run in an OMERO group the user is not a member of.
 
@@ -886,7 +945,7 @@ def ensure_member_of_session_group(client, conn) -> None:
                 "workflow was started in. Join the group, or switch to one "
                 "of your own groups, and start the workflow again.")
     client.setOutput(constants.results.MESSAGE_OUTPUT, rstring(errormsg))
-    raise ValueError(errormsg)
+    raise UserError(errormsg)
 
 
 def runScript() -> None:
@@ -1244,7 +1303,7 @@ def runScript() -> None:
                 errormsg = "ERROR: Please select at least 1 workflow!"
                 client.setOutput(constants.results.MESSAGE_OUTPUT,
                                  rstring(errormsg))
-                raise ValueError(errormsg)
+                raise UserError(errormsg)
             version_errors = ""
             for wf, selected in selected_workflows.items():
                 selected_version = unwrap(client.getInput(f"{wf}_Version"))
@@ -1252,14 +1311,14 @@ def runScript() -> None:
                 if selected and not selected_version:
                     version_errors += f"ERROR: No version for '{wf}'! \n"
             if version_errors:
-                raise ValueError(version_errors)
+                raise UserError(version_errors)
             # Check if user actually selected the output option
             selected_output = resolve_selected_output(client)
             if not any(selected_output.values()):
                 errormsg = "ERROR: Please select at least 1 output method!"
                 client.setOutput(constants.results.MESSAGE_OUTPUT,
                                  rstring(errormsg))
-                raise ValueError(errormsg)
+                raise UserError(errormsg)
             else:
                 logger.info(f"Output options chosen: {selected_output}")
 
@@ -1350,6 +1409,8 @@ def runScript() -> None:
         except Exception as e:
             # Only mark workflow as failed if we actually started one
             logger.error("Exception in wf: ", exc_info=True)
+            if UI_messages:
+                logger.info(f"Progress before the failure: {UI_messages}")
             if 'wf_id' in locals() and wf_id is not None:
                 logger.debug(
                     f"Workflow failed {wf_id} {slurmClient.workflowTracker.repository.get(wf_id)}")
@@ -1359,7 +1420,7 @@ def runScript() -> None:
                     logger.error(
                         f"Database error marking workflow {wf_id} as failed: {db_e}")
             client.setOutput(constants.results.MESSAGE_OUTPUT, rstring(
-                f"{UI_messages} ERROR: {e!r}"))
+                failure_message(e, wf_id)))
             raise  # Re-raise the exception after handling
 
         finally:
@@ -2361,7 +2422,9 @@ def run_workflow(slurmClient: SlurmClient,
             updated messages, SLURM job ID, workflow ID, and task ID.
 
     Raises:
-        SSHException: If job submission or status checking fails.
+        UserError: If the job script is missing on Slurm or the submission
+            fails. The text is a fixed sentence; the details are logged and
+            the original exception is its ``__cause__``.
     """
     global wf_failed  # Declare global at the top of the function
     logger.info(f"Submitting workflow: {name}")
@@ -2479,11 +2542,11 @@ def run_workflow(slurmClient: SlurmClient,
         check_result = read_hpc_command(
             slurmClient, f'test -f "{job_script}"', warn=True)
         if check_result.exited != 0:
-            raise FileNotFoundError(
+            logger.error(
                 f"Job script not found on Slurm: {job_script}. "
                 f"Please generate the job script for '{name}' first "
-                f"(use 'Validate Slurm Setup' or check your slurm-scripts repo)."
-            )
+                f"(use 'Validate Slurm Setup' or check your slurm-scripts repo).")
+            raise UserError(JOB_SCRIPT_MISSING_MESSAGE)
 
         # Older biomero releases forward unknown keywords to Slurm as
         # workflow parameters, so only pass this where it is understood.
@@ -2526,11 +2589,11 @@ def run_workflow(slurmClient: SlurmClient,
                     logger.error(
                         f"Database error updating task {task_id} status: {db_e}")
                     raise
+    except UserError:
+        raise
     except Exception as e:
-        error_msg = f"Failed to submit workflow {name}: {e!r}"
-        logger.error(error_msg, exc_info=True)
-        UI_messages += f" ERROR: {error_msg}"
-        raise SSHException(UI_messages)
+        logger.error(f"Failed to submit workflow {name}: {e!r}", exc_info=True)
+        raise UserError(submission_failure_message(e)) from e
     return UI_messages, slurm_job_id, wf_id, task_id
 
 
