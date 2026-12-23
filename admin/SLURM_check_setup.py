@@ -60,7 +60,7 @@ import sys
 import pkg_resources
 
 # Version constant for easy version management
-VERSION = "2.10.0b8"
+VERSION = "2.10.0b9"
 
 logger = logging.getLogger(__name__)
 # Ping interval of the OMERO session keepalive; stays well below OMERO's
