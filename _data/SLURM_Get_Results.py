@@ -743,6 +743,29 @@ def to_5d(*arys, axes):
     return res[0] if len(res) == 1 else res
 
 
+def retry_namespace_race(save: Any) -> Any:
+    """Call ``save()``, retrying once when it loses the first-use namespace race.
+
+    The first annotation with a new namespace makes the OMERO database insert
+    the namespace row through a check-then-insert trigger. Two writers saving
+    their first annotation at once can both insert, and the second fails on
+    the unique ``namespace_name`` constraint. That happens at most once per
+    namespace per database, so a single retry succeeds. Other errors are not
+    retried. Keep this helper identical in every script: OMERO downloads
+    scripts independently.
+    """
+    try:
+        return save()
+    except Exception as error:
+        detail = (str(error) + " " + str(
+            getattr(error, "serverStackTrace", ""))).lower()
+        if "namespace_name" not in detail:
+            raise
+        logger.info(
+            "Namespace was created concurrently; retrying the save once")
+        return save()
+
+
 def post_provenance_map_annotation(
     conn: BlitzGateway,
     object_type: str,
@@ -771,9 +794,10 @@ def post_provenance_map_annotation(
     import hashlib
 
     def write(values: Dict[str, str]) -> int:
-        annotation_id = ezomero.post_map_annotation(
-            conn=conn, object_type=object_type, object_id=object_id,
-            kv_dict=values, ns=ns, across_groups=across_groups)
+        annotation_id = retry_namespace_race(
+            lambda: ezomero.post_map_annotation(
+                conn=conn, object_type=object_type, object_id=object_id,
+                kv_dict=values, ns=ns, across_groups=across_groups))
         if not annotation_id:
             raise RuntimeError("MapAnnotation save returned no ID")
         return annotation_id
@@ -1685,9 +1709,12 @@ def upload_log_to_omero(client: Any,
         description = f"Log from SLURM job {slurm_job_id}"
         if wf_id:
             description += f" (Workflow {wf_id})"
-        annotation = conn.createFileAnnfromLocalFile(
-            file, mimetype=mimetype,
-            ns=namespace, desc=description)
+        # Only this first log upload can be the first use of its namespace in
+        # a run, so only it needs the retry; later uploads cannot lose the race.
+        annotation = retry_namespace_race(
+            lambda: conn.createFileAnnfromLocalFile(
+                file, mimetype=mimetype,
+                ns=namespace, desc=description))
         # Build a fully-qualified URL so it works from any browser location.
         # omero.client.web.host (e.g. "https://omero.example.com/omero/") is
         # the canonical absolute base; fall back to omero.web.prefix for a
