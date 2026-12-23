@@ -2469,7 +2469,7 @@ def run_workflow(slurmClient: SlurmClient,
                     if not fp['optional']:
                         err = f"Required file attachment '{param_id}' has no annotation ID — cannot run workflow."
                         logger.error(err)
-                        raise ValueError(err)
+                        raise UserError(err)
                     logger.debug(f"No annotation ID supplied for optional param '{param_id}', skipping.")
                     continue
 
@@ -2521,7 +2521,7 @@ def run_workflow(slurmClient: SlurmClient,
                         )
                         logger.warning(err)
                         slurmClient.workflowTracker.fail_task(ft_task_id, err)
-                        raise ValueError(err)
+                        raise UserError(err)
 
                 if collected_paths:
                     # Attachments are routed into param-specific dirs on SLURM
