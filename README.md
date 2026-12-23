@@ -35,6 +35,8 @@ scripts follow. Deployment and administration are documented in NL-BIOMERO.
 CellPose Segmentation and Example Minimal Slurm Script are examples, not the
 standard workflow entry points; NL-BIOMERO does not install them by default.
 
+If `SLURM_Get_Results.py` or `SLURM_Import_Results.py` cannot import the results, the run fails with a short `FAILED:` message and leaves the data on the cluster; the details are in the script log.
+
 ## Installation and compatibility
 
 Use the released NL-BIOMERO containers for a coordinated installation. For a

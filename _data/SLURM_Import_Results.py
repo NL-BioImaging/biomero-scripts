@@ -4059,6 +4059,10 @@ class ResultRecoveryUnsupported(RuntimeError):
     """The filesystem explicitly cannot implement a recovery requirement."""
 
 
+class UserError(RuntimeError):
+    """A failure whose text is written for the user and safe to show as is."""
+
+
 @contextmanager
 def acquire_result_import_lock(results_path, name=".biomero-result-import.lock"):
     """Serialize finalization; kernel locks are released if a worker dies."""
@@ -4291,6 +4295,20 @@ def ensure_result_import_orders(orders, *, allow_submit=True):
         logger.info("Resuming existing import order %s", order["UUID"])
 
 
+def _skip_import_without_images(permanent_storage_path, other_outputs_requested):
+    """Skip the image import for results without images, or fail when it was the only output."""
+    logger.warning("No image files found in %s", permanent_storage_path)
+    if not other_outputs_requested:
+        # OMERO.biomero matches "No image results found to import" in its
+        # FAILURE_REASONS (no_image_results); keep that phrase unchanged.
+        raise UserError(
+            "No image results found to import and no other output was "
+            "requested; results preserved")
+    message = ("\nNo image results found; nothing was imported into the "
+               "selected destination. The other requested outputs are processed.")
+    return message, {}, None
+
+
 def process_importer_workflow(*args, **kwargs):
     results_path = kwargs.get("permanent_storage_path")
     if results_path is None:
@@ -4315,6 +4333,7 @@ def _process_importer_workflow_locked(
     canonical_inputs=None,
     provenance_targets=None,
     recovery=True,
+    other_outputs_requested=False,
 ) -> Tuple[str, Dict[str, str], Optional[Any]]:
     """Process dataset or screen image imports via biomero-importer from comprehensive permanent storage.
 
@@ -4331,10 +4350,14 @@ def _process_importer_workflow_locked(
         username: Username for upload orders.
         permanent_storage_path: Path to permanent storage location.
         wf_id: Workflow ID for metadata. Defaults to None.
-        task_id: Task ID for workflow tracking. Defaults to None.        
+        task_id: Task ID for workflow tracking. Defaults to None.
+        other_outputs_requested: Whether tables, file outputs or attachments
+            were also requested. Results without images then skip the image
+            import instead of failing.
 
     Returns:
-        Tuple of status message, rename map, and importer destination object.
+        Tuple of status message, rename map, and importer destination object
+        (None when the image import was skipped).
     """
     message = ""
     og_name_map: Dict[str, str] = {}
@@ -4368,6 +4391,9 @@ def _process_importer_workflow_locked(
                     "These staged results already have importer orders but no "
                     "recovery record. Review existing registrations before retrying: "
                     + ", ".join(previous))
+        if not find_supported_image_paths(permanent_storage_path):
+            return _skip_import_without_images(permanent_storage_path, other_outputs_requested)
+        if recovery:
             # A crash during renaming or OMERO destination creation is ambiguous.
             # Preserve that fact instead of repeating those side effects blindly.
             write_result_import_state(permanent_storage_path, {
@@ -4480,7 +4506,7 @@ def _process_importer_workflow_locked(
             **({"remote_receipts": remote_receipts} if remote_receipts else {}))
 
         if not orders:
-            raise RuntimeError(
+            raise UserError(
                 "No image files found for importer processing; results preserved")
         state = {
             "schema": 1, "phase": "orders-ready", "request": request,
@@ -5209,6 +5235,45 @@ Resolution:
         return False, error_message
 
 
+# Keep these two identical to SLURM_Get_Results.py.
+IMPORT_FAILED_MESSAGE = (
+    "The results could not be imported into OMERO. Contact your "
+    "administrator; the details are in the script log.")
+
+
+def import_failure_message(wf_id) -> str:
+    """Return the Message output for a failed import.
+
+    The exception text and traceback stay in the script log; the user gets a
+    fixed sentence and the workflow ID, when known.
+
+    Args:
+        wf_id: The workflow ID, when it was resolved.
+
+    Returns:
+        str: ``FAILED:`` and the fixed sentence, then the workflow ID.
+    """
+    text = f"FAILED: {IMPORT_FAILED_MESSAGE}"
+    return f"{text} Workflow ID: {wf_id}." if wf_id else text
+
+
+def failure_output(error, wf_id) -> str:
+    """Return the Message output for a failed run.
+
+    Args:
+        error: The exception that ended the run.
+        wf_id: The workflow ID, when it was resolved.
+
+    Returns:
+        str: The text of a ``UserError`` after ``FAILED:``; the fixed
+            sentence for any other error.
+    """
+    if isinstance(error, UserError):
+        text = f"FAILED: {error}"
+        return f"{text} Workflow ID: {wf_id}." if wf_id else text
+    return import_failure_message(wf_id)
+
+
 def runScript() -> None:
     """Main entry point for SLURM results import with comprehensive data handling.
 
@@ -5522,7 +5587,7 @@ def runScript() -> None:
                 client.setOutput(constants.results.MESSAGE_OUTPUT,
                                  rstring(result_message))
                 if not success:
-                    raise RuntimeError(result_message)
+                    raise UserError(result_message)
                 logger.info(f"Write access check successful: {result_message}")
                 return
 
@@ -5871,7 +5936,10 @@ def runScript() -> None:
                     input_images=input_images, roi_pairs=roi_pairs,
                     canonical_inputs=canonical_input_manifest,
                     provenance_targets=provenance_targets,
-                    recovery=result_recovery)
+                    recovery=result_recovery,
+                    other_outputs_requested=bool(
+                        process_csv_tables or process_file_outputs
+                        or process_attachments))
                 message += importer_message
 
             if unwrap(client.getInput(constants.results.OUTPUT_CREATE_ROIS)):
@@ -6046,8 +6114,9 @@ def runScript() -> None:
 
         except BaseException as e:
             script_failed = True
-            logger.error(f"Script execution failed: {e!r}", exc_info=True)
-            message += f"\nScript execution failed: {e!r}"
+            logger.error(
+                f"Script execution failed: {e!r}\nProgress so far:{message}",
+                exc_info=True)
 
             # Best-effort log upload: if the import failed AFTER the job log was
             # copied from SLURM but BEFORE the happy-path upload ran (e.g. the
@@ -6096,7 +6165,7 @@ def runScript() -> None:
             # Set failure output and re-raise to show red X in OMERO
             try:
                 client.setOutput(constants.results.MESSAGE_OUTPUT,
-                                 rstring(f"FAILED: {message}"))
+                                 rstring(failure_output(e, wf_id)))
             except Exception:
                 pass
 
