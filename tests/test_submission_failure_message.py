@@ -163,6 +163,31 @@ def test_any_other_exception_gets_the_fixed_sentence_without_its_text(run):
     assert 'MARKER' not in message
 
 
+def test_a_plain_value_error_is_not_user_text(run):
+    # Only UserError is written for the user; any other ValueError can hold
+    # paths or commands.
+    message = run.failure_message(ValueError('MARKER'), None)
+    assert message == run.WORKFLOW_FAILED_MESSAGE
+
+
+def test_a_user_error_inside_run_workflow_is_not_turned_into_a_submission_failure(run):
+    class Attached(run.UserError):
+        pass
+    with pytest.raises(ValueError) as raised:
+        submit(run, Attached('Required file attachment has no annotation ID'))
+    assert str(raised.value) == 'Required file attachment has no annotation ID'
+
+
+def test_the_run_script_handler_sets_the_message_from_failure_message():
+    tree = ast.parse(RUN.read_text(encoding='utf-8'))
+    handler = [n for n in ast.walk(tree) if isinstance(n, ast.ExceptHandler)
+               and n.name == 'e' and any(
+                   isinstance(c, ast.Call) and getattr(c.func, 'id', '') == 'failure_message'
+                   for c in ast.walk(n))]
+    assert len(handler) == 1
+    assert 'fail_workflow' in ast.unparse(handler[0])
+
+
 def test_the_workflow_id_ends_the_message(run):
     wf_id = uuid4()
     for error in (run.UserError('x'), RuntimeError('MARKER')):
