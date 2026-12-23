@@ -114,6 +114,8 @@ If this step or annotation persistence fails, the script's `Message` reports
 log. The imported data remains available; a completed import does not imply
 that all its metadata was written.
 
+When a workflow run fails, the `Message` holds one short sentence for the user and the workflow ID; the details are in the activity log and in `biomero.log`.
+
 For an existing result whose storage evidence is missing, an administrator can
 use `backfill_import_storage_provenance()` from the installed import script.
 Run this in the worker's Python environment, with an authenticated administrator
