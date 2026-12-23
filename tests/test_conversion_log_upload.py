@@ -27,7 +27,7 @@ SOURCE_ROOT = Path(os.environ.get(
     "BIOMERO_SCRIPTS_ROOT", Path(__file__).parents[1]
 ))
 SCRIPT_PATH = SOURCE_ROOT / "_data" / "SLURM_Remote_Conversion.py"
-HELPER = "create_log_annotation"
+HELPER = "retry_namespace_race"
 
 CONSTRAINT_ERROR = (
     "ValidationException: could not execute statement; constraint "
