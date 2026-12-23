@@ -15,7 +15,7 @@ SCRIPT_PATH = (SOURCE_ROOT / "__workflows" /
 
 def load_log_upload_function():
     tree = ast.parse(SCRIPT_PATH.read_text(encoding="utf-8"))
-    wanted = {"upload_job_log_to_omero"}
+    wanted = {"upload_job_log_to_omero", "retry_namespace_race"}
     functions = [
         node for node in tree.body
         if isinstance(node, ast.FunctionDef) and node.name in wanted

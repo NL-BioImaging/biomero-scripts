@@ -39,7 +39,8 @@ def load(route):
              "upload_metadata_csv_to_omero", "create_metadata_csv",
              "add_metadata_to_imported_plates", "upload_contents_to_omero"}
     nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef)
-             and (n.name in names or "provenance" in n.name)]
+             and (n.name in names or "provenance" in n.name
+                  or n.name == "retry_namespace_race")]
     ns = dict(constants=biomero_constants, os=os, re=re, csv=csv,
               glob=glob, json=json,
               SUPPORTED_IMAGE_EXTENSIONS=(".tif",), logger=logging.getLogger("test"),
