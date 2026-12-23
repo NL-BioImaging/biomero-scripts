@@ -33,10 +33,13 @@ def tree_of(path):
 
 
 def load_guard(path):
-    node, = [n for n in tree_of(path).body
-             if isinstance(n, ast.FunctionDef) and n.name == GUARD]
-    namespace = dict(constants=constants, rstring=rstring)
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), 'exec'),
+    body = [n for n in tree_of(path).body
+            if (isinstance(n, ast.FunctionDef) and n.name == GUARD)
+            # Newer sources raise this ValueError subclass (biomero-scripts#188).
+            or (isinstance(n, ast.ClassDef) and n.name == 'UserError')]
+    assert any(getattr(n, 'name', '') == GUARD for n in body)
+    namespace = dict(constants=constants, rstring=rstring, UserError=ValueError)
+    exec(compile(ast.Module(body=body, type_ignores=[]), str(path), 'exec'),
          namespace)
     return namespace[GUARD]
 
