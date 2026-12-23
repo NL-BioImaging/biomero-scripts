@@ -2101,9 +2101,8 @@ def extract_workflow_uuid_from_log_file(
 
 
 IMPORT_FAILED_MESSAGE = (
-    "The results could not be imported into OMERO. Nothing was removed from "
-    "the cluster; contact your administrator. The details are in the script "
-    "log.")
+    "The results could not be imported into OMERO. Contact your "
+    "administrator; the details are in the script log.")
 LOG_NOT_UPLOADED_NOTE = "job log not uploaded; see the script log"
 CLEANUP_FAILED_NOTE = (
     "temporary files on the cluster were not removed; see the script log")
