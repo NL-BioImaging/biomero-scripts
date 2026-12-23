@@ -190,3 +190,15 @@ def test_the_dry_run_write_check_raises_its_own_text():
               and ast.unparse(n.exc.args[0]) == 'result_message']
 
     assert len(raises) == 1
+
+
+def test_no_orders_for_the_results_raises_a_user_error():
+    function = definitions(
+        parse(SCRIPT), {'_process_importer_workflow_locked'}
+    )['_process_importer_workflow_locked']
+    raises = [n for n in ast.walk(function) if isinstance(n, ast.Raise)
+              and isinstance(n.exc, ast.Call)
+              and getattr(n.exc.func, 'id', '') == 'UserError'
+              and 'No image files found' in ast.unparse(n.exc.args[0])]
+
+    assert len(raises) == 1
