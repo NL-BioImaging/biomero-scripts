@@ -177,6 +177,23 @@ def register_detached_batches(client: omscripts.client,
     return launcher_task_id
 
 
+def ensure_member_of_session_group(client, conn) -> None:
+    """Refuse to run in an OMERO group the user is not a member of.
+
+    An administrator can start a script in any group, but the import links
+    the results to a group the user must belong to, so a run in another group
+    fails after the transfer and the analysis. Stop before any of that.
+    """
+    context = conn.getEventContext()
+    if context.groupId in context.memberOfGroups:
+        return
+    errormsg = ("ERROR: You are not a member of the OMERO group this "
+                "workflow was started in. Join the group, or switch to one "
+                "of your own groups, and start the workflow again.")
+    client.setOutput(constants.results.MESSAGE_OUTPUT, rstring(errormsg))
+    raise ValueError(errormsg)
+
+
 def runScript() -> None:
     """Main entry point for SLURM batched workflow execution script.
 
@@ -516,6 +533,7 @@ def runScript() -> None:
             # Connect to Omero
             conn = BlitzGateway(client_obj=client)
             conn.SERVICE_OPTS.setOmeroGroup(-1)
+            ensure_member_of_session_group(client, conn)
             svc = conn.getScriptService()
             # Find script
             scripts = svc.getScripts()
