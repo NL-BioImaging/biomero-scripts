@@ -2235,6 +2235,29 @@ def import_completed_job(pipeline: PipelineRun,
     return JobUpdate(finished=True, failed=import_failed, message=log_msg)
 
 
+def retry_namespace_race(save: Any) -> Any:
+    """Call ``save()``, retrying once when it loses the first-use namespace race.
+
+    The first annotation with a new namespace makes the OMERO database insert
+    the namespace row through a check-then-insert trigger. Two writers saving
+    their first annotation at once can both insert, and the second fails on
+    the unique ``namespace_name`` constraint. That happens at most once per
+    namespace per database, so a single retry succeeds. Other errors are not
+    retried. Keep this helper identical in every script: OMERO downloads
+    scripts independently.
+    """
+    try:
+        return save()
+    except Exception as error:
+        detail = (str(error) + " " + str(
+            getattr(error, "serverStackTrace", ""))).lower()
+        if "namespace_name" not in detail:
+            raise
+        logger.info(
+            "Namespace was created concurrently; retrying the save once")
+        return save()
+
+
 def upload_job_log_to_omero(client: Any,
                             conn: BlitzGateway,
                             slurmClient: SlurmClient,
@@ -2279,9 +2302,10 @@ def upload_job_log_to_omero(client: Any,
         previous_group = conn.SERVICE_OPTS.getOmeroGroup()
         conn.SERVICE_OPTS.setOmeroGroup(group_id)
         try:
-            annotation = conn.createFileAnnfromLocalFile(
-                local_path, mimetype=mimetype, ns=namespace,
-                desc=description)
+            annotation = retry_namespace_race(
+                lambda: conn.createFileAnnfromLocalFile(
+                    local_path, mimetype=mimetype, ns=namespace,
+                    desc=description))
         finally:
             conn.SERVICE_OPTS.setOmeroGroup(previous_group)
         obj_id = annotation.getFile().getId()
@@ -2302,7 +2326,10 @@ def upload_job_log_to_omero(client: Any,
     except Exception as e:
         logger.warning(
             f"Failed to upload job log {slurm_job_id} to OMERO: {e}")
-        return f" (failed to upload log for job {slurm_job_id}: {e})"
+        # Fixed note: the raw error would read as a failed job to the caller,
+        # and the detail is in the script log.
+        return (f" (failed to upload log for job {slurm_job_id}; "
+                "see the script log)")
 
 
 def run_workflow(slurmClient: SlurmClient,
