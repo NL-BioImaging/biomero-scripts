@@ -4059,6 +4059,10 @@ class ResultRecoveryUnsupported(RuntimeError):
     """The filesystem explicitly cannot implement a recovery requirement."""
 
 
+class UserError(RuntimeError):
+    """A failure whose text is written for the user and safe to show as is."""
+
+
 @contextmanager
 def acquire_result_import_lock(results_path, name=".biomero-result-import.lock"):
     """Serialize finalization; kernel locks are released if a worker dies."""
@@ -4295,7 +4299,9 @@ def _skip_import_without_images(permanent_storage_path, other_outputs_requested)
     """Skip the image import for results without images, or fail when it was the only output."""
     logger.warning("No image files found in %s", permanent_storage_path)
     if not other_outputs_requested:
-        raise RuntimeError(
+        # OMERO.biomero matches "No image results found to import" in its
+        # FAILURE_REASONS (no_image_results); keep that phrase unchanged.
+        raise UserError(
             "No image results found to import and no other output was "
             "requested; results preserved")
     message = ("\nNo image results found; nothing was imported into the "
@@ -4500,7 +4506,7 @@ def _process_importer_workflow_locked(
             **({"remote_receipts": remote_receipts} if remote_receipts else {}))
 
         if not orders:
-            raise RuntimeError(
+            raise UserError(
                 "No image files found for importer processing; results preserved")
         state = {
             "schema": 1, "phase": "orders-ready", "request": request,
@@ -5229,6 +5235,46 @@ Resolution:
         return False, error_message
 
 
+# Keep these two identical to SLURM_Get_Results.py.
+IMPORT_FAILED_MESSAGE = (
+    "The results could not be imported into OMERO. Nothing was removed from "
+    "the cluster; contact your administrator. The details are in the script "
+    "log.")
+
+
+def import_failure_message(wf_id) -> str:
+    """Return the Message output for a failed import.
+
+    The exception text and traceback stay in the script log; the user gets a
+    fixed sentence and the workflow ID, when known.
+
+    Args:
+        wf_id: The workflow ID, when it was resolved.
+
+    Returns:
+        str: ``FAILED:`` and the fixed sentence, then the workflow ID.
+    """
+    text = f"FAILED: {IMPORT_FAILED_MESSAGE}"
+    return f"{text} Workflow ID: {wf_id}." if wf_id else text
+
+
+def failure_output(error, wf_id) -> str:
+    """Return the Message output for a failed run.
+
+    Args:
+        error: The exception that ended the run.
+        wf_id: The workflow ID, when it was resolved.
+
+    Returns:
+        str: The text of a ``UserError`` after ``FAILED:``; the fixed
+            sentence for any other error.
+    """
+    if isinstance(error, UserError):
+        text = f"FAILED: {error}"
+        return f"{text} Workflow ID: {wf_id}." if wf_id else text
+    return import_failure_message(wf_id)
+
+
 def runScript() -> None:
     """Main entry point for SLURM results import with comprehensive data handling.
 
@@ -5542,7 +5588,7 @@ def runScript() -> None:
                 client.setOutput(constants.results.MESSAGE_OUTPUT,
                                  rstring(result_message))
                 if not success:
-                    raise RuntimeError(result_message)
+                    raise UserError(result_message)
                 logger.info(f"Write access check successful: {result_message}")
                 return
 
@@ -6069,8 +6115,9 @@ def runScript() -> None:
 
         except BaseException as e:
             script_failed = True
-            logger.error(f"Script execution failed: {e!r}", exc_info=True)
-            message += f"\nScript execution failed: {e!r}"
+            logger.error(
+                f"Script execution failed: {e!r}\nProgress so far:{message}",
+                exc_info=True)
 
             # Best-effort log upload: if the import failed AFTER the job log was
             # copied from SLURM but BEFORE the happy-path upload ran (e.g. the
@@ -6119,7 +6166,7 @@ def runScript() -> None:
             # Set failure output and re-raise to show red X in OMERO
             try:
                 client.setOutput(constants.results.MESSAGE_OUTPUT,
-                                 rstring(f"FAILED: {message}"))
+                                 rstring(failure_output(e, wf_id)))
             except Exception:
                 pass
 
