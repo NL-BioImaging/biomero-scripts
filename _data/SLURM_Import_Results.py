@@ -5237,9 +5237,8 @@ Resolution:
 
 # Keep these two identical to SLURM_Get_Results.py.
 IMPORT_FAILED_MESSAGE = (
-    "The results could not be imported into OMERO. Nothing was removed from "
-    "the cluster; contact your administrator. The details are in the script "
-    "log.")
+    "The results could not be imported into OMERO. Contact your "
+    "administrator; the details are in the script log.")
 
 
 def import_failure_message(wf_id) -> str:
