@@ -11,9 +11,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from omero.rtypes import rstring, unwrap
 
 from biomero import constants
+
+# omero-py is not a harness dependency; the guard only passes plain strings.
+rstring = unwrap = lambda value: value
 
 ROOT = Path(os.environ.get('BIOMERO_SCRIPTS_ROOT', Path(__file__).parents[1]))
 RUN = ROOT / '__workflows' / 'SLURM_Run_Workflow.py'
