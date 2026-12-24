@@ -27,7 +27,7 @@ _TAIL_LINES = "Tail_Lines"
 _DEFAULT_TAIL_LINES = 5000
 
 # Version constant for easy version management
-VERSION = "2.10.0b10"
+VERSION = "2.10.0b11"
 
 logger = logging.getLogger(__name__)
 
