@@ -79,7 +79,7 @@ import numpy as np
 from omero_metadata.populate import ParsingContext
 
 # Version constant for easy version management
-VERSION = "2.10.0b9"
+VERSION = "2.10.0b10"
 
 
 def get_images_by_ids(conn, image_ids):
