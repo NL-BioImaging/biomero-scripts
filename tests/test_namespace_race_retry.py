@@ -22,6 +22,8 @@ import pytest
 import biomero.constants as biomero_constants
 
 from script_output_names import OUTPUT_NAMES, module_constant
+import test_canonical_zarr_transfer as canonical
+from test_canonical_zarr_transfer import pixel_identity  # noqa: F401 (fixture)
 
 
 SOURCE_ROOT = Path(os.environ.get(
@@ -34,6 +36,9 @@ SCRIPTS = {
     "Get_Results": SOURCE_ROOT / "_data" / "SLURM_Get_Results.py",
     "Import_Results": SOURCE_ROOT / "_data" / "SLURM_Import_Results.py",
 }
+# The Image Transfer script: its canonical registration writes are wrapped
+# too. Kept apart from SCRIPTS so the four-script gate below stays as it was.
+TRANSFER = SOURCE_ROOT / "_data" / "_SLURM_Image_Transfer.py"
 
 CONSTRAINT_ERROR = (
     "ValidationException: could not execute statement; constraint "
@@ -51,6 +56,14 @@ def _has_helper():
     return all(f"def {HELPER}" in path.read_text(encoding="utf-8")
                for path in SCRIPTS.values())
 
+
+def _transfer_has_helper():
+    return f"def {HELPER}" in TRANSFER.read_text(encoding="utf-8")
+
+
+transfer_fix = pytest.mark.skipif(
+    not _transfer_has_helper(),
+    reason="needs the namespace-race fix in _SLURM_Image_Transfer.py")
 
 pytestmark = pytest.mark.skipif(
     not _has_helper(),
@@ -120,6 +133,10 @@ def test_helper_is_textually_identical_in_every_script():
         tree, functions = _functions(path)
         sources[script] = ast.get_source_segment(
             path.read_text(encoding="utf-8"), functions[HELPER])
+    if _transfer_has_helper():
+        tree, functions = _functions(TRANSFER)
+        sources["Image_Transfer"] = ast.get_source_segment(
+            TRANSFER.read_text(encoding="utf-8"), functions[HELPER])
     assert len(set(sources.values())) == 1, (
         "keep the helper identical: OMERO downloads scripts independently")
     reference = next(iter(sources.values()))
@@ -413,3 +430,66 @@ def test_provenance_other_errors_are_not_retried(route):
 
     assert result == (None, "failed")
     assert post.calls == 1
+
+
+# _SLURM_Image_Transfer: canonical registration, first use ----------------
+
+def transfer_functions():
+    ns = canonical._load_canonical_functions()
+    assert HELPER in ns or not _transfer_has_helper()
+    return ns
+
+
+def write_image_source(pixel_identity, writer):
+    ns = transfer_functions()
+    return ns["attach_canonical_source"](
+        "connection", canonical.Object(7, []), "Image",
+        canonical.source(pixel_identity), annotation_writer=writer)
+
+
+def write_plate_source(pixel_identity, writer):
+    ns = transfer_functions()
+    ns["load_group_storage_roots"] = lambda: {}
+    ns["resolve_managed_source_path"] = lambda *_args: Path("/plate.zarr")
+    ns["load_canonical_marker"] = (
+        lambda _path, **_kwargs: canonical.plate_source(pixel_identity))
+    return ns["attach_canonical_plate_source"](
+        "connection", canonical.Object(9, []),
+        canonical.plate_source(pixel_identity), annotation_writer=writer)
+
+
+WRITERS = pytest.mark.parametrize(
+    "write", [write_image_source, write_plate_source],
+    ids=["image", "plate"])
+
+
+@transfer_fix
+@WRITERS
+def test_canonical_registration_retries_the_namespace_race(
+        pixel_identity, write):
+    writer = Flaky([ServerError(CONSTRAINT_ERROR)], result=99)
+
+    assert write(pixel_identity, writer) == 99
+    assert writer.calls == 2
+
+
+@transfer_fix
+@WRITERS
+def test_canonical_registration_does_not_retry_other_errors(
+        pixel_identity, write):
+    writer = Flaky([ServerError("disk full")])
+
+    with pytest.raises(ServerError, match="disk full"):
+        write(pixel_identity, writer)
+    assert writer.calls == 1
+
+
+@transfer_fix
+@WRITERS
+def test_canonical_registration_gives_up_after_one_retry(
+        pixel_identity, write):
+    writer = Flaky([ServerError(CONSTRAINT_ERROR)] * 2)
+
+    with pytest.raises(ServerError):
+        write(pixel_identity, writer)
+    assert writer.calls == 2
