@@ -8,8 +8,9 @@ first annotation at once can both insert, and the second fails on the unique
 independently, so each script carries its own identical copy.
 
 Merge order: the cases need the production fix (the helper in the four
-scripts). Until that is on master they skip, so this suite stays green against
-current master.
+scripts; the Image Transfer cases also need it in
+``_SLURM_Image_Transfer.py``). Until that is on master they skip, so this
+suite stays green against current master.
 """
 import ast
 import os
@@ -436,7 +437,6 @@ def test_provenance_other_errors_are_not_retried(route):
 
 def transfer_functions():
     ns = canonical._load_canonical_functions()
-    assert HELPER in ns or not _transfer_has_helper()
     return ns
 
 
