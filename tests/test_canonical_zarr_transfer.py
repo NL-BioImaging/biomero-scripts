@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 from time import monotonic
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -85,9 +86,12 @@ def _load_canonical_functions():
         node for node in tree.body
         if isinstance(node, ast.FunctionDef) and node.name in wanted | {
             "verified_plate_source", "upgrade_reused_canonical",
-            "verify_exported_plate_source", "canonical_interchange_profile"}
+            "verify_exported_plate_source", "canonical_interchange_profile",
+            # Optional: only present once the namespace-race fix is in.
+            "retry_namespace_race"}
     ]
     namespace = {
+        "Any": Any,
         "CANONICAL_MARKER_NAME": CANONICAL_MARKER_NAME,
         "CANONICAL_PLATE_IMAGE_NAMESPACE": CANONICAL_PLATE_IMAGE_NAMESPACE,
         "CANONICAL_PLATE_LABEL_NAMESPACE": CANONICAL_PLATE_LABEL_NAMESPACE,
