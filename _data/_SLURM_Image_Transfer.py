@@ -248,6 +248,29 @@ def _update_canonical_annotation(annotation, values):
     return saver()
 
 
+def retry_namespace_race(save: Any) -> Any:
+    """Call ``save()``, retrying once when it loses the first-use namespace race.
+
+    The first annotation with a new namespace makes the OMERO database insert
+    the namespace row through a check-then-insert trigger. Two writers saving
+    their first annotation at once can both insert, and the second fails on
+    the unique ``namespace_name`` constraint. That happens at most once per
+    namespace per database, so a single retry succeeds. Other errors are not
+    retried. Keep this helper identical in every script: OMERO downloads
+    scripts independently.
+    """
+    try:
+        return save()
+    except Exception as error:
+        detail = (str(error) + " " + str(
+            getattr(error, "serverStackTrace", ""))).lower()
+        if "namespace_name" not in detail:
+            raise
+        logger.info(
+            "Namespace was created concurrently; retrying the save once")
+        return save()
+
+
 def get_shallow_reference(obj):
     """Resolve one deterministic managed shallow reference from an OMERO Image."""
     candidates = []
@@ -1242,14 +1265,14 @@ def attach_canonical_source(
         from ezomero import post_map_annotation
 
         annotation_writer = post_map_annotation
-    return annotation_writer(
+    return retry_namespace_race(lambda: annotation_writer(
         conn=conn,
         object_type=object_type,
         object_id=int(obj.getId()),
         kv_dict=source.to_annotation_values(),
         ns=CANONICAL_SOURCE_NAMESPACE,
         across_groups=False,
-    )
+    ))
 
 
 def attach_canonical_plate_source(
@@ -1290,14 +1313,14 @@ def attach_canonical_plate_source(
         from ezomero import post_map_annotation
 
         annotation_writer = post_map_annotation
-    return annotation_writer(
+    return retry_namespace_race(lambda: annotation_writer(
         conn=conn,
         object_type="Plate",
         object_id=int(plate.getId()),
         kv_dict=index.to_annotation_values(),
         ns=CANONICAL_PLATE_SOURCE_NAMESPACE,
         across_groups=False,
-    )
+    ))
 
 
 def validate_omero_image_semantics(image, guard):
