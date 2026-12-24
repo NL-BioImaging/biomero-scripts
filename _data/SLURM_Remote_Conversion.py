@@ -95,6 +95,29 @@ def resolve_log_fallback_target(client, conn):
     return []
 
 
+def retry_namespace_race(save: Any) -> Any:
+    """Call ``save()``, retrying once when it loses the first-use namespace race.
+
+    The first annotation with a new namespace makes the OMERO database insert
+    the namespace row through a check-then-insert trigger. Two writers saving
+    their first annotation at once can both insert, and the second fails on
+    the unique ``namespace_name`` constraint. That happens at most once per
+    namespace per database, so a single retry succeeds. Other errors are not
+    retried. Keep this helper identical in every script: OMERO downloads
+    scripts independently.
+    """
+    try:
+        return save()
+    except Exception as error:
+        detail = (str(error) + " " + str(
+            getattr(error, "serverStackTrace", ""))).lower()
+        if "namespace_name" not in detail:
+            raise
+        logger.info(
+            "Namespace was created concurrently; retrying the save once")
+        return save()
+
+
 def upload_conversion_log_to_omero(client: Any,
                                    conn: BlitzGateway,
                                    slurmClient: SlurmClient,
@@ -146,8 +169,10 @@ def upload_conversion_log_to_omero(client: Any,
         if wf_id:
             description += f" (Workflow {wf_id})"
 
-        annotation = conn.createFileAnnfromLocalFile(
-            local_path, mimetype=mimetype, ns=namespace, desc=description)
+        annotation = retry_namespace_race(
+            lambda: conn.createFileAnnfromLocalFile(
+                local_path, mimetype=mimetype, ns=namespace,
+                desc=description))
 
         # Link to every resolved container so the log is findable in OMERO.
         for target in (targets or []):
@@ -177,7 +202,9 @@ def upload_conversion_log_to_omero(client: Any,
     except Exception as e:
         # Never let log upload break the conversion result handling.
         logger.warning(f"Failed to upload conversion log to OMERO: {e}")
-        return f" (failed to upload conversion log: {e})"
+        # Fixed note: the raw error would read as a failed conversion to
+        # SLURM_Run_Workflow, and the detail is in the script log.
+        return " (conversion log not uploaded; see the script log)"
 
 
 def runScript() -> None:
